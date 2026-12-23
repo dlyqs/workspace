@@ -8,6 +8,8 @@ public struct ProjectRecord: Codable, Equatable, Identifiable, Sendable {
     public var lastOpened: Date
     public var isTrusted = false
     public var expanded: [String] = []
+    /// 上次使用的视图，再次打开时沿用。
+    public var view: ProjectView?
 
     public var id: String { path }
     public var name: String { (path as NSString).lastPathComponent }

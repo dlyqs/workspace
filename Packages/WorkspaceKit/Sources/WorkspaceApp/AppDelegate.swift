@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var accounts = makeAccounts()
     private lazy var workbench = makeWorkbench()
     private lazy var projects = ProjectCoordinator(library: ProjectLibrary(paths: paths), workbench: { [unowned self] in workbench })
+    private lazy var launcher = Launcher(servers: library, projects: projects, workbench: { [unowned self] in workbench })
+    private lazy var search = SearchPalette(launcher: launcher)
     private lazy var projectCommands = ProjectCommands(coordinator: projects)
 
     /// 通过打开文件启动时，文件先于布局恢复送达。
@@ -72,66 +74,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func makeWorkbench() -> WorkbenchController {
-        let workbench = WorkbenchController(
-            file: JSONFile(url: paths.layoutFile, version: 1),
-            makeContent: { [unowned self] in makeContent($0) },
-            makeSidebar: { [unowned self] window in
-                let project = projects.model(for: window)
-                return NSHostingView(rootView: SidebarView(project: project, model: SidebarModel(library: library, project: project, actions: SidebarActions(
-                    newTerminal: { [unowned self] in workbench.newTerminal(nil) },
-                    showAccounts: { [unowned self] in showAccounts() },
-                    detachAccounts: { [unowned self] in detachAccounts() },
-                    connect: { [unowned self] in connect($0) }))))
-            },
-            makeToolbarView: { [unowned self] in NSHostingView(rootView: ProjectToolbar(model: projects.model(for: $0))) })
-        workbench.defaultDirectory = { [unowned self] in projects.directory(of: $0) }
-        workbench.onWindowClosed = { [unowned self] in projects.windowClosed($0) }
+        let workbench = WorkbenchController(store: LayoutStore(paths: paths), makeContent: { [unowned self] in makeContent($0) })
+        workbench.makeEmptyTab = { [unowned self] in
+            let model = OpenListModel(launcher: launcher)
+            return OpenListHost(model: model, content: EmptyTabView(model: model) { [unowned self] in self.workbench.search(nil) })
+        }
+        workbench.describe = { [unowned self] in describe($0) }
+        workbench.panelCommands = { [unowned self] in projects.commands(for: $0) }
+        workbench.showSearch = { [unowned self] in search.toggle(over: $0) }
+        workbench.onLayoutChange = { [unowned self] in launcher.layoutChanged() }
         return workbench
+    }
+
+    private func describe(_ kind: PanelDescriptor.Kind) -> String {
+        switch kind {
+        case .terminal: "终端"
+        case .accounts: "账号"
+        case .blank: "新窗口"
+        case let .ssh(id): library.profile(id)?.name ?? "服务器"
+        case let .project(pane): (pane.path as NSString).lastPathComponent
+        }
     }
 
     private func makeContent(_ panel: PanelDescriptor) -> any PanelContent {
         switch panel.kind {
         case let .terminal(directory): return TerminalPanel(directory: directory)
         case .accounts: return AccountsPanel(model: accounts)
-        case .git, .changes, .file:
-            return projects.makeContent(panel) ?? MissingPanel(kind: panel.kind, title: "项目", message: "找不到项目文件夹", symbol: "folder.badge.questionmark",
-                                                               hint: "它可能已被移走。可关闭此面板，或重新打开文件夹。")
+        case .blank: return BlankPanel(id: panel.id, launcher: launcher, workbench: { [unowned self] in workbench })
+        case .project:
+            return projects.makeContent(panel) ?? MissingPanel(kind: panel.kind, title: describe(panel.kind), message: "找不到项目文件夹", symbol: "folder.badge.questionmark",
+                                                               hint: "它可能已被移走。可关闭此窗口，或重新打开文件夹。")
         case let .ssh(id):
-            guard let profile = library.profile(id) else { 
-                return MissingPanel(kind: panel.kind, title: "VPS", message: "连接配置已删除", symbol: "server.rack", hint: "可关闭此面板，或在侧栏重新添加 VPS。")
+            guard let profile = library.profile(id) else {
+                return MissingPanel(kind: panel.kind, title: "服务器", message: "连接配置已删除", symbol: "server.rack", hint: "可关闭此窗口，或在新窗口中重新添加服务器。")
             }
             return SSHPanel(profile: profile, environment: SSHEnvironment(
                 helper: Self.helperURL,
                 savedPassword: { [passwords] in try? passwords.password(profile: $0, target: $1) }))
         }
-    }
-
-    private func showAccounts() {
-        if let existing = workbench.layout.panels.first(where: { $0.kind == .accounts }) {
-            workbench.reveal(existing.id)
-        } else {
-            workbench.open(.accounts)
-        }
-    }
-
-    private func detachAccounts() {
-        if let existing = workbench.layout.panels.first(where: { $0.kind == .accounts }) {
-            workbench.moveToNewWindow(existing.id)
-            workbench.reveal(existing.id)
-        } else {
-            workbench.openWindow(.accounts)
-        }
-    }
-
-    private func connect(_ profile: SSHProfile) {
-        // 恢复后尚未连接的同一配置面板直接复用。编辑过的配置需要新面板才能生效。
-        let idle = workbench.layout.panels.first {
-            guard let panel = workbench.content($0.id) as? SSHPanel else { return false }
-            return panel.session.profile == profile && !panel.session.isActive
-        }
-        let id = idle?.id ?? workbench.open(.ssh(profileID: profile.id))
-        workbench.reveal(id)
-        (workbench.content(id) as? SSHPanel)?.connect()
     }
 
     /// 打包后位于 Contents/Helpers，开发时与主程序同目录。

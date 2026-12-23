@@ -110,22 +110,26 @@ private let longText = (1...300).map { "## 第 \($0) 节\n\n用于检查位置�
             var workbench: WorkbenchController!
             let coordinator = ProjectCoordinator(library: box.library) { workbench }
             workbench = WorkbenchController(
-                file: JSONFile(url: box.root.appendingPathComponent("support/layout.json"), version: 1), showsWindows: false,
-                makeContent: { coordinator.makeContent($0) ?? PlainPanel(kind: $0.kind) },
-                makeSidebar: { _ = coordinator.model(for: $0); return NSView() })
+                store: LayoutStore(url: box.root.appendingPathComponent("support/layout-v2.json")), showsWindows: false,
+                makeContent: { coordinator.makeContent($0) ?? PlainPanel(kind: $0.kind) })
             workbench.restore()
-            let window = try #require(workbench.focusedWindow), model = coordinator.model(for: window)
-            model.open(box.project.path)
-            let session = try #require(model.session)
-            model.host.openFile(session, session.path + "/a.md", false)
-            @MainActor func files() -> [FilePanel] { workbench.layout.panels.compactMap { workbench.content($0.id) as? FilePanel } }
+            coordinator.open(box.project.path)
+            @MainActor func panels() -> [ProjectPanel] { workbench.contents.compactMap { $0 as? ProjectPanel } }
+            let model = panels()[0].model
             coordinator.openDocument(box.project.appendingPathComponent("a.md"))
-            #expect(files().count == 1 && coordinator.markdown === files()[0].model)
+            #expect(panels().count == 1 && model.view == .files && coordinator.markdown === model.viewer)
             coordinator.openDocument(other)
-            #expect(files().count == 2)
-            #expect(files().contains { $0.model.path == other.path && $0.model.session.path == other.deletingLastPathComponent().path })
-            // 打开单个文件不改变窗口的当前项目和最近项目。
-            #expect(coordinator.model(for: window).session === session && box.library.records.map(\.path) == [session.path])
+            #expect(panels().count == 2)
+            #expect(panels()[1].model.file == other.path && panels()[1].model.session.path == other.deletingLastPathComponent().path)
+            // 打开单个文件不改变已有窗口和最近项目。
+            #expect(model.file == model.session.path + "/a.md" && box.library.records.map(\.path) == [model.session.path])
+            coordinator.openDocument(box.project.appendingPathComponent("a.md"))
+            #expect(panels().count == 2 && coordinator.current === model)
+            // 固定为终端的窗口不显示文件，另开窗口。
+            model.select(.terminal)
+            model.togglePin()
+            coordinator.openDocument(box.project.appendingPathComponent("a.md"))
+            #expect(panels().count == 3 && model.view == .terminal)
             await workbench.shutdown()
         }
     }

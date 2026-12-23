@@ -18,7 +18,7 @@ enum DiffState {
     }
 }
 
-/// 工作区变更面板：显示提交侧栏中选中的文件。
+/// 工作区变更：显示列表中选中的文件。
 @MainActor @Observable
 public final class ChangeViewerModel {
     struct Conflict {
@@ -131,7 +131,7 @@ public enum MarkdownMode: String, CaseIterable, Sendable {
     }
 }
 
-/// 只读文件面板。
+/// 只读文件视图。
 @MainActor @Observable
 public final class FileViewerModel {
     enum State: Sendable {
@@ -160,6 +160,8 @@ public final class FileViewerModel {
     @ObservationIgnored private var watcher: FileWatcher?
     /// 打开前需要用户确认的目标。
     @ObservationIgnored public var onConfirm: ((MarkdownTarget) -> Void)?
+    /// 链接指向目录时，在目录树中定位。
+    @ObservationIgnored var onLocate: ((_ path: String) -> Void)?
     @ObservationIgnored public var onChange: (() -> Void)?
 
     private struct Stamp: Equatable { var modified: Date?; var size: Int? }
@@ -235,7 +237,7 @@ public final class FileViewerModel {
         var isDirectory: ObjCBool = false
         // 只读视图不显示目录，改为在目录树中定位。
         if FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
-            Task { await session.tree.reveal(path) }
+            onLocate?(path)
         } else { show(path, anchor: anchor) }
     }
 
@@ -306,7 +308,7 @@ public final class FileViewerModel {
     }
 }
 
-/// Git 日志面板。
+/// Git 日志。
 @MainActor @Observable
 public final class GitLogModel {
     struct Row: Identifiable, Equatable {

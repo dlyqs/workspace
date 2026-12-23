@@ -9,6 +9,7 @@ final class AccountsPanel: PanelContent {
     let view: NSView
     var onChange: (() -> Void)?
     let title = "账号"
+    let symbol = "person.crop.circle"
     let restorableKind = PanelDescriptor.Kind.accounts
     private let model: AccountsModel
 

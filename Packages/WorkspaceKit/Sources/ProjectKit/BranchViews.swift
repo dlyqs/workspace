@@ -1,78 +1,19 @@
 import GitKit
 import SwiftUI
 
-/// 工具栏左侧的项目、分支与同步状态。没有项目时不显示 Git 控件。
-public struct ProjectToolbar: View {
+/// 分支列表，以及切换、合并和同步。
+public struct BranchMenu: View {
     @Bindable var model: ProjectWindowModel
+    let dismiss: () -> Void
+    private var session: ProjectSession { model.session }
+    private var actions: GitActions { model.actions }
 
-    public init(model: ProjectWindowModel) { self.model = model }
+    public init(model: ProjectWindowModel, dismiss: @escaping () -> Void) {
+        self.model = model
+        self.dismiss = dismiss
+    }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            Menu {
-                ForEach(model.library.records.prefix(10)) { record in Button(record.name) { model.open(record.path) }.help(record.path) }
-                Divider()
-                Button("打开文件夹") { model.host.chooseFolder() }
-                if model.session != nil { Button("关闭项目") { model.closeProject() } }
-            } label: {
-                Label(model.session?.name ?? "打开项目", systemImage: "folder").labelStyle(.titleAndIcon).lineLimit(1)
-            }
-            .frame(maxWidth: 180).fixedSize()
-            if let session = model.session, let actions = model.actions, session.repository != nil {
-                Button { model.showsBranches.toggle() } label: {
-                    Label(branch(session.snapshot), systemImage: "arrow.triangle.branch").labelStyle(.titleAndIcon).lineLimit(1).truncationMode(.middle)
-                }
-                .frame(maxWidth: 200).fixedSize().help("分支")
-                .popover(isPresented: $model.showsBranches, arrowEdge: .bottom) { BranchMenu(model: model, session: session, actions: actions) }
-                sync(session)
-                activity(session)
-            }
-        }
-    }
-
-    private func branch(_ snapshot: GitSnapshot) -> String {
-        if let name = snapshot.operation?.branch ?? snapshot.branch { return name }
-        return snapshot.head.map { "游离 \($0.prefix(8))" } ?? "尚无提交"
-    }
-
-    @ViewBuilder private func sync(_ session: ProjectSession) -> some View {
-        if let ref = session.snapshot.currentRef, let upstream = ref.upstream {
-            let name = upstream.replacing("refs/remotes/", with: "", maxReplacements: 1)
-            Group {
-                if ref.upstreamGone { Text("上游已删除") }
-                else if ref.ahead == 0, ref.behind == 0 { Image(systemName: "checkmark").accessibilityLabel("与上游一致") }
-                else { Text([ref.ahead > 0 ? "↑\(ref.ahead)" : nil, ref.behind > 0 ? "↓\(ref.behind)" : nil].compactMap { $0 }.joined(separator: " ")).monospacedDigit() }
-            }
-            .font(.callout).foregroundStyle(.secondary)
-            .help("\(name)：领先 \(ref.ahead)，落后 \(ref.behind)")
-        }
-    }
-
-    @ViewBuilder private func activity(_ session: ProjectSession) -> some View {
-        if let title = session.activity {
-            ProgressView().controlSize(.small)
-            Text(title).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-            Button("取消", systemImage: "xmark.circle") { session.cancelOperation() }.labelStyle(.iconOnly).buttonStyle(.borderless).help("取消")
-        } else if let notice = session.notice, notice.level != .success {
-            Button { model.showsNotice.toggle() } label: {
-                Label(notice.title, systemImage: "exclamationmark.triangle.fill").labelStyle(.titleAndIcon).lineLimit(1).foregroundStyle(.orange)
-            }
-            .buttonStyle(.borderless).frame(maxWidth: 220)
-            .popover(isPresented: $model.showsNotice, arrowEdge: .bottom) {
-                NoticeView(notice: notice) { model.showsNotice = false; session.notice = nil }.padding(12).frame(width: 340)
-            }
-        } else if session.snapshot.operation != nil {
-            Button("需要处理") { model.mode = .commit }.help(GitText.operation(session.snapshot) ?? "")
-        }
-    }
-}
-
-struct BranchMenu: View {
-    @Bindable var model: ProjectWindowModel
-    let session: ProjectSession
-    let actions: GitActions
-
-    var body: some View {
         let filter = model.branchFilter.trimmingCharacters(in: .whitespaces)
         let local = refs(.local, filter), remote = refs(.remote, filter)
         VStack(alignment: .leading, spacing: 8) {
@@ -114,7 +55,7 @@ struct BranchMenu: View {
     }
 
     private func run(_ action: () -> Void) {
-        model.showsBranches = false
+        dismiss()
         action()
     }
 

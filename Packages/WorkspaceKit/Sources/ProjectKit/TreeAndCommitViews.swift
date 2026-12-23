@@ -2,62 +2,11 @@ import AppKit
 import GitKit
 import SwiftUI
 
-/// 侧栏中的项目目录。
-public struct ProjectSidebar: View {
+/// 项目目录。展开状态由同一项目的各窗口共用，选中状态各自独立。
+struct FileTreeView: View {
     @Bindable var model: ProjectWindowModel
-
-    public init(model: ProjectWindowModel) { self.model = model }
-
-    public var body: some View {
-        if let session = model.session {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text(session.name).font(.headline).lineLimit(1).truncationMode(.middle).help(session.path)
-                    Spacer(minLength: 0)
-                    Button("定位当前文件", systemImage: "scope") { model.locateCurrentFile() }.help("定位当前文件")
-                    if session.repository != nil {
-                        Button("Git 日志", systemImage: "clock.arrow.circlepath") { model.showLog() }.help("打开 Git 日志")
-                    }
-                }
-                .labelStyle(.iconOnly).buttonStyle(.borderless)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                FileTreeView(tree: session.tree, session: session, model: model)
-            }
-        } else {
-            RecentProjects(model: model)
-        }
-    }
-}
-
-struct RecentProjects: View {
-    let model: ProjectWindowModel
-
-    var body: some View {
-        List {
-            Button("打开文件夹", systemImage: "folder.badge.plus") { model.host.chooseFolder() }.buttonStyle(.plain)
-            if let failure = model.openFailure {
-                Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
-            }
-            if !model.library.records.isEmpty {
-                Section("最近项目") {
-                    ForEach(model.library.records) { record in
-                        Button { model.open(record.path) } label: {
-                            Label(record.name, systemImage: "folder").frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
-                        }
-                        .buttonStyle(.plain).help(record.path)
-                        .contextMenu { Button("从列表移除") { model.library.forget(record.path) } }
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-    }
-}
-
-private struct FileTreeView: View {
-    @Bindable var tree: FileTreeModel
-    let session: ProjectSession
-    let model: ProjectWindowModel
+    private var session: ProjectSession { model.session }
+    private var tree: FileTreeModel { model.session.tree }
 
     var body: some View {
         let changes = changedPaths
@@ -65,7 +14,7 @@ private struct FileTreeView: View {
             ContentUnavailableView("无法读取文件夹", systemImage: "folder.badge.questionmark", description: Text("它可能已被移走，或没有访问权限。"))
         } else {
             ScrollViewReader { proxy in
-                List(tree.rows, selection: $tree.selection) { row in
+                List(tree.rows, selection: $model.treeSelection) { row in
                     FileRow(row: row, change: changes[row.id]) { tree.toggle(row.id) }
                         .tag(row.id)
                         .listRowSeparator(.hidden)
@@ -78,15 +27,15 @@ private struct FileTreeView: View {
                 } primaryAction: { paths in
                     if let path = paths.first { open(path) }
                 }
-                .onChange(of: tree.selection) { _, path in
-                    // 单击文件即在预览面板中显示，定位操作本身不再重复打开。
-                    guard let path, tree.revealed != path, let row = tree.rows.first(where: { $0.id == path }), !row.entry.isDirectory else { return }
-                    model.host.openFile(session, path, false)
+                .onChange(of: model.treeSelection) { _, path in
+                    // 单击文件即显示。跟随当前文件的选中变化不再重复打开。
+                    guard let path, path != model.file, let row = tree.rows.first(where: { $0.id == path }), !row.entry.isDirectory else { return }
+                    model.showFile(path)
                 }
-                .onChange(of: tree.revealed) { _, path in
+                .onChange(of: model.revealed, initial: true) { _, path in
                     guard let path else { return }
                     proxy.scrollTo(path)
-                    tree.revealed = nil
+                    model.revealed = nil
                 }
             }
         }
@@ -94,12 +43,12 @@ private struct FileTreeView: View {
 
     private func open(_ path: String) {
         guard let row = tree.rows.first(where: { $0.id == path }) else { return }
-        if row.entry.isDirectory { tree.toggle(path) } else { model.host.openFile(session, path, false) }
+        if row.entry.isDirectory { tree.toggle(path) } else { model.showFile(path) }
     }
 
     @ViewBuilder private func menu(_ path: String) -> some View {
         let isDirectory = tree.rows.first { $0.id == path }?.entry.isDirectory ?? false
-        if !isDirectory { Button("在新面板打开") { model.host.openFile(session, path, true) } }
+        if !isDirectory { Button("在新窗口打开") { model.openInNewWindow(path) } }
         Button("在此处打开终端") { model.host.openTerminal(isDirectory ? path : (path as NSString).deletingLastPathComponent) }
         Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
         Button("拷贝路径") {
@@ -159,36 +108,18 @@ struct ChangeLetter: View {
     }
 }
 
-/// 侧栏中的变更与提交。
-public struct CommitSidebar: View {
-    @Bindable var model: ProjectWindowModel
+/// 变更列表与提交。
+struct CommitPane: View {
+    let model: ProjectWindowModel
 
-    public init(model: ProjectWindowModel) { self.model = model }
-
-    public var body: some View {
-        if let session = model.session, let actions = model.actions {
-            if session.repository == nil {
-                ContentUnavailableView(session.isLoaded ? "不是 Git 仓库" : "正在读取", systemImage: "point.3.connected.trianglepath.dotted",
-                                       description: Text(session.problem ?? ""))
-            } else if !session.isTrusted {
-                ContentUnavailableView {
-                    Label("尚未信任此项目", systemImage: "lock.shield")
-                } description: {
-                    Text("可以浏览文件、日志和分支。信任后才能查看变更和执行 Git 操作。")
-                } actions: {
-                    Button("信任此项目") { actions.requestTrust() }
-                }
-            } else {
-                VStack(spacing: 0) {
-                    OperationBanner(session: session, actions: actions)
-                    ChangeList(model: model, session: session, actions: actions)
-                    Divider()
-                    if let notice = session.notice { NoticeView(notice: notice) { session.notice = nil }.padding(10) }
-                    if session.snapshot.operation == nil { CommitForm(session: session, commit: session.commit, actions: actions) }
-                }
-            }
-        } else {
-            RecentProjects(model: model)
+    var body: some View {
+        let session = model.session, actions = model.actions
+        VStack(spacing: 0) {
+            OperationBanner(session: session, actions: actions)
+            ChangeList(model: model, session: session, actions: actions)
+            Divider()
+            if let notice = session.notice { NoticeView(notice: notice) { session.notice = nil }.padding(10) }
+            if session.snapshot.operation == nil { CommitForm(session: session, commit: session.commit, actions: actions) }
         }
     }
 }
@@ -297,7 +228,7 @@ private struct ChangeList: View {
             }
             .disabled(!session.isReady)
             Divider()
-            Button("打开文件") { model.host.openFile(session, session.absolutePath(change.path), false) }
+            Button("打开文件") { model.showFile(session.absolutePath(change.path)) }
             Button("用默认程序打开") { model.host.openExternally(session.absolutePath(change.path)) }
         }
     }
@@ -349,11 +280,16 @@ private struct CommitForm: View {
     }
 }
 
-struct NoticeView: View {
+public struct NoticeView: View {
     let notice: ProjectNotice
     let dismiss: () -> Void
 
-    var body: some View {
+    public init(notice: ProjectNotice, dismiss: @escaping () -> Void) {
+        self.notice = notice
+        self.dismiss = dismiss
+    }
+
+    public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Label(notice.title, systemImage: symbol).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)

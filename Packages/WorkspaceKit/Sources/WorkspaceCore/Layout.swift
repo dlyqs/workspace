@@ -1,28 +1,95 @@
 import CoreGraphics
 import Foundation
 
+public enum ProjectView: String, Codable, Sendable, CaseIterable {
+    case terminal, files, git
+
+    public var title: String {
+        switch self {
+        case .terminal: "终端"
+        case .files: "文件"
+        case .git: "Git"
+        }
+    }
+}
+
+public enum GitSection: String, Codable, Sendable, CaseIterable { case changes, log }
+
+/// 项目窗口的可恢复状态。
+public struct ProjectPane: Codable, Equatable, Sendable {
+    public var path: String
+    public var view: ProjectView
+    /// 固定后隐藏切换控件，只显示 `view`。
+    public var isPinned = false
+    public var section = GitSection.changes
+    public var file: String?
+    /// 终端当前目录。为 nil 时使用项目目录。
+    public var directory: String?
+
+    public init(path: String, view: ProjectView = .terminal, isPinned: Bool = false, section: GitSection = .changes,
+                file: String? = nil, directory: String? = nil) {
+        self.path = path
+        self.view = view
+        self.isPinned = isPinned
+        self.section = section
+        self.file = file
+        self.directory = directory
+    }
+}
+
 /// 面板的可恢复描述。只含类型、目录和连接引用，不含终端内容或命令。
 public struct PanelDescriptor: Codable, Equatable, Identifiable, Sendable {
-    public enum Kind: Codable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
         case terminal(directory: String?)
         case ssh(profileID: UUID)
         case accounts
-        case git(project: String)
-        case changes(project: String)
-        case file(project: String, path: String)
-
-        public var project: String? {
-            switch self {
-            case let .git(project), let .changes(project), let .file(project, _): project
-            default: nil
-            }
-        }
+        case project(ProjectPane)
+        /// 刚新增、尚未选择内容的窗口。
+        case blank
     }
 
     public let id: UUID
     public var kind: Kind
 
     public init(id: UUID = UUID(), kind: Kind) { self.id = id; self.kind = kind }
+}
+
+extension PanelDescriptor.Kind: Codable {
+    /// 第 1 版布局中的 Git、变更和文件面板读取为对应视图的项目窗口，写入时不再使用。
+    private enum Stored: Codable {
+        case terminal(directory: String?)
+        case ssh(profileID: UUID)
+        case accounts
+        case project(ProjectPane)
+        case blank
+        case git(project: String)
+        case changes(project: String)
+        case file(project: String, path: String)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        self = switch try Stored(from: decoder) {
+        case let .terminal(directory): .terminal(directory: directory)
+        case let .ssh(id): .ssh(profileID: id)
+        case .accounts: .accounts
+        case let .project(pane): .project(pane)
+        case .blank: .blank
+        case let .git(project): .project(ProjectPane(path: project, view: .git, section: .log))
+        case let .changes(project): .project(ProjectPane(path: project, view: .git, section: .changes))
+        case let .file(project, path): .project(ProjectPane(path: project, view: .files, file: path))
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        let stored: Stored = switch self {
+        case let .terminal(directory): .terminal(directory: directory)
+        case let .ssh(id): .ssh(profileID: id)
+        case .accounts: .accounts
+        case let .project(pane): .project(pane)
+        case .blank: .blank
+        }
+        try stored.encode(to: encoder)
+    }
 }
 
 public enum SplitAxis: String, Codable, Sendable { case horizontal, vertical }
@@ -32,6 +99,17 @@ public enum Edge: String, Codable, Sendable, CaseIterable {
 
     public var axis: SplitAxis { self == .left || self == .right ? .horizontal : .vertical }
     public var isLeading: Bool { self == .left || self == .top }
+}
+
+/// 两块之间可拖动的间隙。
+public struct Gutter: Equatable, Sendable {
+    public var split: UUID
+    /// 位于第 `index` 块之后。
+    public var index: Int
+    public var axis: SplitAxis
+    public var frame: CGRect
+    /// 所在层可分配的总长度，不含间隙。
+    public var room: CGFloat
 }
 
 public indirect enum LayoutNode: Codable, Equatable, Sendable {
@@ -62,15 +140,9 @@ public indirect enum LayoutNode: Codable, Equatable, Sendable {
 
     public func contains(_ id: UUID) -> Bool { panels.contains { $0.id == id } }
 
-    /// 结构相同而比例不同时无需重建视图。
-    public func hasSameStructure(as other: LayoutNode) -> Bool {
-        switch (self, other) {
-        case let (.panel(a), .panel(b)): a.id == b.id
-        case let (.split(a), .split(b)):
-            a.id == b.id && a.axis == b.axis && a.children.count == b.children.count
-                && zip(a.children, b.children).allSatisfy { $0.hasSameStructure(as: $1) }
-        default: false
-        }
+    public func split(_ id: UUID) -> Split? {
+        guard case let .split(split) = self else { return nil }
+        return split.id == id ? split : split.children.lazy.compactMap { $0.split(id) }.first
     }
 
     func inserting(_ panel: PanelDescriptor, at edge: Edge, of target: UUID) -> LayoutNode {
@@ -94,6 +166,18 @@ public indirect enum LayoutNode: Codable, Equatable, Sendable {
         }
     }
 
+    /// 占一整列或一整行，与同方向已有的列或行均分。
+    func insertingOuter(_ panel: PanelDescriptor, at edge: Edge) -> LayoutNode {
+        var split = Split(axis: edge.axis, children: [self], fractions: [1])
+        if case let .split(existing) = self, existing.axis == edge.axis { split = existing }
+        let share = 1 / Double(split.children.count + 1), position = edge.isLeading ? 0 : split.children.count
+        split.fractions = split.fractions.map { $0 * (1 - share) }
+        split.children.insert(.panel(panel), at: position)
+        split.fractions.insert(share, at: position)
+        return .split(split)
+    }
+
+    /// 空出的位置由前一个相邻块补上，没有前一个则由后一个补上，其余尺寸不变。
     func removing(_ id: UUID) -> LayoutNode? {
         switch self {
         case let .panel(panel): return panel.id == id ? nil : self
@@ -103,19 +187,18 @@ public indirect enum LayoutNode: Codable, Equatable, Sendable {
                 split.children[index] = child
             } else {
                 split.children.remove(at: index)
-                split.fractions.remove(at: index)
+                let freed = split.fractions.remove(at: index)
+                if !split.fractions.isEmpty { split.fractions[max(0, index - 1)] += freed }
             }
             return LayoutNode.split(split).normalized()
         }
     }
 
-    func updating(_ id: UUID, _ change: (inout PanelDescriptor) -> Void) -> LayoutNode {
+    func mappingPanels(_ change: (PanelDescriptor) -> PanelDescriptor) -> LayoutNode {
         switch self {
-        case var .panel(panel):
-            if panel.id == id { change(&panel) }
-            return .panel(panel)
+        case let .panel(panel): return .panel(change(panel))
         case var .split(split):
-            split.children = split.children.map { $0.updating(id, change) }
+            split.children = split.children.map { $0.mappingPanels(change) }
             return .split(split)
         }
     }
@@ -147,159 +230,48 @@ public indirect enum LayoutNode: Codable, Equatable, Sendable {
         guard children.count > 1 else { return children.first }
         let total = sizes.reduce(0, +)
         split.children = children
-        split.fractions = sizes.map { $0 / total }
+        // 已经归一的比例保持原值，保存和读取不会累积误差。
+        split.fractions = abs(total - 1) < 1e-9 ? sizes : sizes.map { $0 / total }
         return .split(split)
     }
 
-    /// 单位正方形内的位置，原点在左上角。
-    public func frames(in rect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) -> [(id: UUID, frame: CGRect)] {
-        switch self {
-        case let .panel(panel): return [(panel.id, rect)]
-        case let .split(split):
-            var offset = 0.0
-            return zip(split.children, split.fractions).flatMap { child, fraction in
-                defer { offset += fraction }
-                let frame = split.axis == .horizontal
-                    ? CGRect(x: rect.minX + rect.width * offset, y: rect.minY, width: rect.width * fraction, height: rect.height)
-                    : CGRect(x: rect.minX, y: rect.minY + rect.height * offset, width: rect.width, height: rect.height * fraction)
-                return child.frames(in: frame)
-            }
+    /// 各块与间隙的位置，原点在左上角。
+    public func measure(in rect: CGRect, gap: CGFloat) -> (panels: [(id: UUID, frame: CGRect)], gutters: [Gutter]) {
+        guard case let .split(split) = self else { return ([(panels[0].id, rect)], []) }
+        let isRow = split.axis == .horizontal, count = split.children.count
+        let room = max(0, (isRow ? rect.width : rect.height) - gap * CGFloat(count - 1))
+        var offset = isRow ? rect.minX : rect.minY
+        var panels: [(id: UUID, frame: CGRect)] = [], gutters: [Gutter] = []
+        func slice(_ length: CGFloat) -> CGRect {
+            defer { offset += length }
+            return isRow ? CGRect(x: offset, y: rect.minY, width: length, height: rect.height)
+                : CGRect(x: rect.minX, y: offset, width: rect.width, height: length)
         }
+        for index in 0..<count {
+            let inner = split.children[index].measure(in: slice(room * split.fractions[index]), gap: gap)
+            panels += inner.panels
+            gutters += inner.gutters
+            if index < count - 1 { gutters.append(Gutter(split: split.id, index: index, axis: split.axis, frame: slice(gap), room: room)) }
+        }
+        return (panels, gutters)
     }
 
-    public func minimumSize(panel: CGSize, divider: CGFloat) -> CGSize {
+    /// 单位正方形内的位置。
+    public func frames() -> [(id: UUID, frame: CGRect)] { measure(in: CGRect(x: 0, y: 0, width: 1, height: 1), gap: 0).panels }
+
+    public func minimumSize(panel: CGSize, gap: CGFloat) -> CGSize {
         guard case let .split(split) = self else { return panel }
-        let sizes = split.children.map { $0.minimumSize(panel: panel, divider: divider) }
-        let gaps = divider * CGFloat(sizes.count - 1)
+        let sizes = split.children.map { $0.minimumSize(panel: panel, gap: gap) }
+        let gaps = gap * CGFloat(sizes.count - 1)
         return split.axis == .horizontal
             ? CGSize(width: sizes.map(\.width).reduce(gaps, +), height: sizes.map(\.height).max() ?? 0)
             : CGSize(width: sizes.map(\.width).max() ?? 0, height: sizes.map(\.height).reduce(gaps, +))
     }
-}
 
-public struct WindowLayout: Codable, Equatable, Identifiable, Sendable {
-    public let id: UUID
-    public var root: LayoutNode
-    public var focused: UUID
-    public var zoomed: UUID?
-    public var frame: CGRect?
-    public var sidebarCollapsed: Bool
-    /// 窗口当前项目的目录。
-    public var project: String?
-
-    public init(id: UUID = UUID(), panel: PanelDescriptor, frame: CGRect? = nil, sidebarCollapsed: Bool = false) {
-        self.id = id
-        root = .panel(panel)
-        focused = panel.id
-        self.frame = frame
-        self.sidebarCollapsed = sidebarCollapsed
-    }
-}
-
-/// 全部窗口的布局。所有结构变化都在这里完成，界面只负责呈现。
-public struct WorkspaceLayout: Codable, Equatable, Sendable {
-    public private(set) var windows: [WindowLayout] = []
-
-    public init() {}
-
-    public func window(containing panel: UUID) -> WindowLayout? { windows.first { $0.root.contains(panel) } }
-    public func window(_ id: UUID) -> WindowLayout? { windows.first { $0.id == id } }
-    public var panels: [PanelDescriptor] { windows.flatMap(\.root.panels) }
-
-    @discardableResult
-    public mutating func openWindow(_ panel: PanelDescriptor, frame: CGRect? = nil) -> UUID {
-        let window = WindowLayout(panel: panel, frame: frame)
-        windows.append(window)
-        return window.id
-    }
-
-    public mutating func insert(_ panel: PanelDescriptor, at edge: Edge, of target: UUID) {
-        guard !panels.contains(where: { $0.id == panel.id }) else { return }
-        change(containing: target) {
-            $0.root = $0.root.inserting(panel, at: edge, of: target)
-            $0.focused = panel.id
-            $0.zoomed = nil
-        }
-    }
-
-    public mutating func remove(_ panel: UUID) {
-        guard let index = windows.firstIndex(where: { $0.root.contains(panel) }) else { return }
-        let next = neighborForClosing(panel, in: windows[index].root)
-        guard let root = windows[index].root.removing(panel) else {
-            windows.remove(at: index)
-            return
-        }
-        windows[index].root = root
-        if windows[index].zoomed == panel { windows[index].zoomed = nil }
-        if windows[index].focused == panel { windows[index].focused = next ?? root.panels[0].id }
-    }
-
-    /// 移动到另一面板旁，可跨窗口。面板标识不变，因此会话不会重启。
-    public mutating func move(_ panel: UUID, to edge: Edge, of target: UUID) {
-        guard panel != target, let descriptor = panels.first(where: { $0.id == panel }),
-              window(containing: target) != nil else { return }
-        remove(panel)
-        insert(descriptor, at: edge, of: target)
-    }
-
-    /// 已经独占一个窗口时返回 nil。
-    @discardableResult
-    public mutating func moveToNewWindow(_ panel: UUID, frame: CGRect? = nil) -> UUID? {
-        guard let source = window(containing: panel), source.root.panels.count > 1,
-              let descriptor = source.root.panels.first(where: { $0.id == panel }) else { return nil }
-        remove(panel)
-        return openWindow(descriptor, frame: frame)
-    }
-
-    public mutating func removeWindow(_ id: UUID) { windows.removeAll { $0.id == id } }
-
-    public mutating func focus(_ panel: UUID) {
-        change(containing: panel) {
-            $0.focused = panel
-            if $0.zoomed != nil { $0.zoomed = panel }
-        }
-    }
-
-    public mutating func toggleZoom(_ panel: UUID) {
-        change(containing: panel) {
-            $0.focused = panel
-            $0.zoomed = $0.zoomed == nil && $0.root.panels.count > 1 ? panel : nil
-        }
-    }
-
-    public mutating func setFractions(_ fractions: [Double], split id: UUID) {
-        guard fractions.allSatisfy({ $0.isFinite && $0 > 0 }) else { return }
-        let total = fractions.reduce(0, +)
-        for index in windows.indices {
-            windows[index].root = windows[index].root.mappingSplits {
-                if $0.id == id, $0.children.count == fractions.count { $0.fractions = fractions.map { $0 / total } }
-            }
-        }
-    }
-
-    public mutating func equalize(window id: UUID) {
-        change(window: id) {
-            $0.zoomed = nil
-            $0.root = $0.root.mappingSplits { split in
-                split.fractions = split.children.map { _ in 1 / Double(split.children.count) }
-            }
-        }
-    }
-
-    public mutating func updatePanel(_ id: UUID, kind: PanelDescriptor.Kind) {
-        change(containing: id) { $0.root = $0.root.updating(id) { $0.kind = kind } }
-    }
-
-    public mutating func setFrame(_ frame: CGRect, window id: UUID) { change(window: id) { $0.frame = frame } }
-    public mutating func setProject(_ path: String?, window id: UUID) { change(window: id) { $0.project = path } }
-    public mutating func setSidebarCollapsed(_ value: Bool, window id: UUID) {
-        change(window: id) { $0.sidebarCollapsed = value }
-    }
-
-    /// 指定方向上与当前面板重叠最多的最近面板。
-    public func neighbor(of panel: UUID, toward edge: Edge) -> UUID? {
-        guard let frames = window(containing: panel)?.root.frames(),
-              let origin = frames.first(where: { $0.id == panel })?.frame else { return nil }
+    /// 指定方向上与 `panel` 重叠最多的最近一块。
+    func neighbor(of panel: UUID, toward edge: Edge, among allowed: [UUID]? = nil) -> UUID? {
+        let frames = frames()
+        guard let origin = frames.first(where: { $0.id == panel })?.frame else { return nil }
         let tolerance = 1e-6
         func distance(_ frame: CGRect) -> CGFloat {
             switch edge {
@@ -315,48 +287,22 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
                 : min(origin.maxX, frame.maxX) - max(origin.minX, frame.minX)
         }
         return frames
-            .filter { $0.id != panel && distance($0.frame) >= -tolerance && overlap($0.frame) > tolerance }
+            .filter { $0.id != panel && allowed?.contains($0.id) != false && distance($0.frame) >= -tolerance && overlap($0.frame) > tolerance }
             .min { a, b in
                 let first = distance(a.frame), second = distance(b.frame)
                 return abs(first - second) > tolerance ? first < second : overlap(a.frame) > overlap(b.frame)
             }?.id
     }
 
-    /// 修复读取到的布局：去除重复面板与空节点，重置失效的焦点和放大状态。
-    public func validated() -> WorkspaceLayout {
-        var result = WorkspaceLayout()
-        var seen = Set<UUID>(), windowIDs = Set<UUID>()
-        for var window in windows where windowIDs.insert(window.id).inserted {
-            var ids = Set<UUID>()
-            // 同一窗口内重复的标识无法安全拆开，整窗放弃。
-            guard window.root.panels.allSatisfy({ ids.insert($0.id).inserted }),
-                  ids.isDisjoint(with: seen), let root = window.root.normalized() else { continue }
-            seen.formUnion(ids)
-            window.root = root
-            if !ids.contains(window.focused) { window.focused = root.panels[0].id }
-            if let zoomed = window.zoomed, !ids.contains(zoomed) || ids.count == 1 { window.zoomed = nil }
-            if let frame = window.frame,
-               ![frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite) || frame.width < 100 || frame.height < 100 {
-                window.frame = nil
-            }
-            result.windows.append(window)
+    /// 关闭 `panel` 后补位并获得焦点的一块。
+    func heir(of panel: UUID) -> UUID? {
+        func search(_ node: LayoutNode) -> UUID? {
+            guard case let .split(split) = node, let index = split.children.firstIndex(where: { $0.contains(panel) }) else { return nil }
+            if case .split = split.children[index] { return search(split.children[index]) }
+            let among = split.children[index > 0 ? index - 1 : 1].panels.map(\.id)
+            let edge: Edge = split.axis == .horizontal ? (index > 0 ? .left : .right) : (index > 0 ? .top : .bottom)
+            return neighbor(of: panel, toward: edge, among: among) ?? among.first
         }
-        return result
-    }
-
-    private func neighborForClosing(_ panel: UUID, in root: LayoutNode) -> UUID? {
-        let ids = root.panels.map(\.id)
-        guard let index = ids.firstIndex(of: panel), ids.count > 1 else { return nil }
-        return index > 0 ? ids[index - 1] : ids[1]
-    }
-
-    private mutating func change(containing panel: UUID, _ body: (inout WindowLayout) -> Void) {
-        guard let index = windows.firstIndex(where: { $0.root.contains(panel) }) else { return }
-        body(&windows[index])
-    }
-
-    private mutating func change(window id: UUID, _ body: (inout WindowLayout) -> Void) {
-        guard let index = windows.firstIndex(where: { $0.id == id }) else { return }
-        body(&windows[index])
+        return search(self)
     }
 }

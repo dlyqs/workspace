@@ -47,7 +47,7 @@ private struct PathHeader: View {
     }
 }
 
-/// 工作区变更面板。
+/// 工作区中一个文件的变更。
 public struct ChangeView: View {
     let model: ChangeViewerModel
     let actions: GitActions
@@ -72,7 +72,7 @@ public struct ChangeView: View {
                     DiffStateView(state: model.state, identity: "\(change.area)\(change.path)", emptyText: "没有内容") { model.loadAll() }
                 }
             } else {
-                ContentUnavailableView("没有选中的文件", systemImage: "plus.forwardslash.minus", description: Text("在“提交”侧栏中选择文件查看差异。"))
+                ContentUnavailableView("没有选中的文件", systemImage: "plus.forwardslash.minus", description: Text("从列表中选择文件查看差异。"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -129,65 +129,92 @@ private struct ConflictView: View {
     }
 }
 
-/// 只读文件面板。
+/// 只读文件视图。
 public struct FileView: View {
     @Bindable var model: FileViewerModel
+    /// 顶部显示的路径。为 nil 时只有 Markdown 文件才有顶部栏。
+    var title: String?
+    var toggleList: (() -> Void)?
 
     public init(model: FileViewerModel) { self.model = model }
 
+    init(model: FileViewerModel, title: String, toggleList: (() -> Void)?) {
+        self.model = model
+        self.title = title
+        self.toggleList = toggleList
+    }
+
     public var body: some View {
-        Group {
-            switch model.state {
-            case .loading: ProgressView().controlSize(.small)
-            case let .message(text): Text(text).foregroundStyle(.secondary)
-            case let .text(content, isTruncated):
-                VStack(spacing: 0) {
-                    if let markdown = model.markdown {
-                        markdownBar(markdown)
-                        Divider()
-                        MarkdownPane(content: content, source: markdown, mode: model.mode, identity: model.path,
-                                     resources: model.resources, jump: model.jump, onLink: { model.follow($0) })
-                    } else {
-                        CodeView(content: content, identity: model.path)
-                    }
-                    if isTruncated {
-                        Divider()
-                        Text("文件较大，只显示前 10 MiB").font(.callout).foregroundStyle(.secondary).padding(6)
+        VStack(spacing: 0) {
+            if title != nil || model.markdown != nil {
+                bar
+                Divider()
+            }
+            Group {
+                switch model.state {
+                case .loading: ProgressView().controlSize(.small)
+                case let .message(text): Text(text).foregroundStyle(.secondary)
+                case let .text(content, isTruncated):
+                    VStack(spacing: 0) {
+                        if let markdown = model.markdown {
+                            MarkdownPane(content: content, source: markdown, mode: model.mode, identity: model.path,
+                                         resources: model.resources, jump: model.jump, onLink: { model.follow($0) })
+                        } else {
+                            CodeView(content: content, identity: model.path)
+                        }
+                        if isTruncated {
+                            Divider()
+                            Text("文件较大，只显示前 10 MiB").font(.callout).foregroundStyle(.secondary).padding(6)
+                        }
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private func markdownBar(_ markdown: MarkdownSource) -> some View {
+    private var bar: some View {
         HStack(spacing: 8) {
-            Menu {
-                ForEach(Array(markdown.headings.prefix(300).enumerated()), id: \.offset) { _, heading in
-                    Button(String(repeating: "    ", count: heading.level - 1) + (heading.title.isEmpty ? "（无标题）" : String(heading.title.prefix(60)))) {
-                        model.jump(to: heading)
-                    }
-                }
-            } label: { Label("目录", systemImage: "list.bullet.indent") }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(markdown.headings.isEmpty)
+            if let toggleList { ListToggle(action: toggleList) }
+            if let title { Text(title).font(.callout).lineLimit(1).truncationMode(.head).help(model.path) }
             Spacer(minLength: 0)
-            Picker("显示方式", selection: $model.mode) {
-                ForEach(MarkdownMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            if let markdown = model.markdown {
+                Menu {
+                    ForEach(Array(markdown.headings.prefix(300).enumerated()), id: \.offset) { _, heading in
+                        Button(String(repeating: "    ", count: heading.level - 1) + (heading.title.isEmpty ? "（无标题）" : String(heading.title.prefix(60)))) {
+                            model.jump(to: heading)
+                        }
+                    }
+                } label: { Label("目录", systemImage: "list.bullet.indent") }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(markdown.headings.isEmpty)
+                Picker("显示方式", selection: $model.mode) {
+                    ForEach(MarkdownMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
         }
         .controlSize(.small)
+        .frame(minHeight: 20)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
     }
 }
 
-/// Git 日志面板：分支、提交列表、详情和差异。窄窗先收起分支，再把详情移到列表下方。
+/// 窄窗口中展开或收起列表。
+struct ListToggle: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button("显示或隐藏列表", systemImage: "sidebar.left", action: action).labelStyle(.iconOnly).buttonStyle(.borderless).help("显示或隐藏列表")
+    }
+}
+
+/// Git 日志：分支、提交列表、详情和差异。窄窗先收起分支，再把详情移到列表下方。
 public struct GitLogView: View {
     @Bindable var model: GitLogModel
 
@@ -312,9 +339,9 @@ public struct GitLogView: View {
                         Text(details.message).fixedSize(horizontal: false, vertical: true)
                         Group {
                             Text(details.commit.id).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                            Text("\(details.commit.author) <\(details.commit.email)>，\(details.commit.date.formatted(date: .numeric, time: .shortened))")
+                            Text("\(details.commit.author) <\(details.commit.email)>，\(GitText.time(details.commit.date))")
                             if details.committer != details.commit.author {
-                                Text("由 \(details.committer) 提交于 \(details.commitDate.formatted(date: .numeric, time: .shortened))")
+                                Text("由 \(details.committer) 提交于 \(GitText.time(details.commitDate))")
                             }
                         }
                         .font(.caption).foregroundStyle(.secondary)

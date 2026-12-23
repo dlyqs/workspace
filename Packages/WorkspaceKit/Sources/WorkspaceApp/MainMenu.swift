@@ -46,13 +46,18 @@ enum MainMenu {
             item("退出 Workspace", #selector(NSApplication.terminate(_:)), "q"),
         ])
         _ = add("文件", [
-            command("新建终端", #selector(WorkbenchController.newTerminal(_:)), "t"),
-            command("新建窗口", #selector(WorkbenchController.newWindow(_:)), "n"),
+            command("新建终端", #selector(WorkbenchController.newTerminal(_:)), "n"),
+            command("新建标签页", #selector(WorkbenchController.newTab(_:)), "t"),
+            command("新建窗口", #selector(WorkbenchController.newPanel(_:)), "n", [.command, .option]),
+            command("新建 macOS 窗口", #selector(WorkbenchController.newWindow(_:)), "n", [.command, .shift]),
+            .separator(),
+            command("搜索并打开", #selector(WorkbenchController.search(_:)), "p"),
             project("打开文件夹", #selector(ProjectCommands.openFolder(_:)), "o"),
             .separator(),
-            command("移到新窗口", #selector(WorkbenchController.detachPanel(_:)), "n", [.command, .shift]),
-            command("关闭面板", #selector(WorkbenchController.closePanel(_:)), "w"),
-            item("关闭窗口", #selector(NSWindow.performClose(_:)), "w", [.command, .shift]),
+            command("移到新 macOS 窗口", #selector(WorkbenchController.detachPanel(_:))),
+            command("关闭窗口", #selector(WorkbenchController.closePanel(_:)), "w"),
+            command("关闭标签页", #selector(WorkbenchController.closeCurrentTab(_:)), "w", [.command, .shift]),
+            item("关闭 macOS 窗口", #selector(NSWindow.performClose(_:))),
         ])
         _ = add("编辑", [
             item("撤销", Selector(("undo:")), "z"),
@@ -68,10 +73,9 @@ enum MainMenu {
             find("查找上一个", .previous, "g", [.command, .shift]),
         ])
         _ = add("显示", [
-            command("切换侧栏", #selector(WorkbenchController.toggleSidebar(_:)), "s", [.command, .control]),
-            project("工作台侧栏", #selector(ProjectCommands.showWorkbench(_:)), "1"),
-            project("项目侧栏", #selector(ProjectCommands.showProject(_:)), "2"),
-            project("提交侧栏", #selector(ProjectCommands.showCommit(_:)), "3"),
+            project("终端", #selector(ProjectCommands.showTerminal(_:)), "1", [.command, .option]),
+            project("文件", #selector(ProjectCommands.showFiles(_:)), "2", [.command, .option]),
+            project("Git", #selector(ProjectCommands.showGit(_:)), "3", [.command, .option]),
             project("定位当前文件", #selector(ProjectCommands.locateFile(_:)), "j", [.command, .shift]),
             project("切换 Markdown 阅读、源码与并排", #selector(ProjectCommands.cycleMarkdown(_:)), "m", [.command, .shift]),
             .separator(),
@@ -80,7 +84,7 @@ enum MainMenu {
             command("向左分屏", #selector(WorkbenchController.splitLeft(_:))),
             command("向上分屏", #selector(WorkbenchController.splitUp(_:))),
             .separator(),
-            command("放大或还原面板", #selector(WorkbenchController.toggleZoom(_:)), "\r", [.command, .shift]),
+            command("放大或还原", #selector(WorkbenchController.toggleZoom(_:)), "\r", [.command, .shift]),
             command("恢复均等比例", #selector(WorkbenchController.equalizePanels(_:)), "=", [.command, .control]),
             .separator(),
             command("焦点左移", #selector(WorkbenchController.focusLeft(_:)), arrow(NSLeftArrowFunctionKey), [.command, .option]),
@@ -89,7 +93,7 @@ enum MainMenu {
             command("焦点下移", #selector(WorkbenchController.focusDown(_:)), arrow(NSDownArrowFunctionKey), [.command, .option]),
         ])
         _ = add("Git", [
-            project("日志", #selector(ProjectCommands.showLog(_:)), "9"),
+            project("日志", #selector(ProjectCommands.showLog(_:))),
             .separator(),
             project("提交", #selector(ProjectCommands.showCommit(_:)), "k"),
             project("获取", #selector(ProjectCommands.fetch(_:))),
@@ -100,9 +104,18 @@ enum MainMenu {
             .separator(),
             project("刷新", #selector(ProjectCommands.refresh(_:)), "r"),
         ])
-        NSApp.windowsMenu = add("窗口", [
+        let tabs = NSMenuItem(title: "切换标签页", action: nil, keyEquivalent: "")
+        tabs.submenu = NSMenu(title: tabs.title)
+        for number in 1...9 {
+            let tab = command(number == 9 ? "最后一个标签页" : "第 \(number) 个标签页", #selector(WorkbenchController.selectTab(_:)), "\(number)")
+            tab.tag = number
+            tabs.submenu?.addItem(tab)
+        }
+        NSApplication.shared.windowsMenu = add("窗口", [
             item("最小化", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("缩放", #selector(NSWindow.performZoom(_:))),
+            .separator(),
+            tabs,
         ])
         return main
     }

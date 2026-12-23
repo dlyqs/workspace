@@ -82,6 +82,7 @@ public final class ProjectSession: Identifiable {
             repository = nil
             problem = GitText.describe(error).title
         }
+        if repository == nil { snapshot = GitSnapshot(); status = nil }
         // 关联工作树的引用保存在主仓库中。
         let extra = repository.map { [$0.gitDirectory.path, $0.commonDirectory.path, $0.worktree.path] } ?? []
         watch([path] + extra)
@@ -159,6 +160,14 @@ public final class ProjectSession: Identifiable {
 
     private func load(_ refresh: Refresh) async {
         guard let repository else { return }
+        guard FileManager.default.fileExists(atPath: repository.gitDirectory.path) else {
+            // 仓库已被删除。重新识别会再次载入，不能在本次载入内等待它。
+            self.repository = nil
+            snapshot = GitSnapshot()
+            status = nil
+            Task { await openRepository() }
+            return
+        }
         do {
             // 状态需要读取全部受控文件，先显示引用。
             if refresh.contains(.refs) {
@@ -224,7 +233,7 @@ public final class ProjectSession: Identifiable {
     }
 
     func updateActivity(_ title: String) { if activity != nil { activity = title } }
-    func cancelOperation() { operationTask?.cancel() }
+    public func cancelOperation() { operationTask?.cancel() }
     /// 供测试等待当前写操作结束。
     func finishOperation() async { await operationTask?.value }
 

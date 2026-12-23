@@ -20,9 +20,6 @@ public final class FileTreeModel {
 
     private(set) var rows: [Row] = []
     private(set) var isUnreadable = false
-    var selection: String?
-    /// 需要滚动到的行，界面处理后清除。
-    var revealed: String?
     @ObservationIgnored private let root: String
     @ObservationIgnored private var children: [String: [Entry]] = [:]
     @ObservationIgnored private(set) var expanded: Set<String>
@@ -57,7 +54,7 @@ public final class FileTreeModel {
         for path in affected { Task { await load(path) } }
     }
 
-    /// 展开上级目录并选中文件。
+    /// 展开文件的全部上级目录。选中与滚动由各窗口自行处理。
     func reveal(_ path: String) async {
         guard path.hasPrefix(root + "/") else { return }
         var directory = root
@@ -67,8 +64,6 @@ public final class FileTreeModel {
             if children[directory] == nil { await load(directory) }
         }
         rebuild()
-        selection = path
-        revealed = path
         onExpansionChange?(expanded.sorted())
     }
 

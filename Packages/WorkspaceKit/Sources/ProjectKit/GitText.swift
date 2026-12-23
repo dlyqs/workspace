@@ -4,6 +4,23 @@ import WorkspaceCore
 
 /// 错误与状态的中文说明。
 enum GitText {
+    private static let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        // 固定格式须配固定区域，否则会受系统的历法和 12 小时制设置影响。
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
+    /// 提交时间，列表与详情使用同一格式。
+    static func time(_ date: Date) -> String { formatter.string(from: date) }
+
+    /// 分支名。变基等操作进行中时取原分支。
+    static func branch(_ snapshot: GitSnapshot) -> String {
+        if let name = snapshot.operation?.branch ?? snapshot.branch { return name }
+        return snapshot.head.map { "游离 \($0.prefix(8))" } ?? "尚无提交"
+    }
+
     static func describe(_ error: any Error) -> ProjectNotice {
         switch error {
         case is CancellationError: return ProjectNotice(.attention, "已取消，当前显示的是仓库实际状态")

@@ -85,9 +85,9 @@ private func childProcesses() -> Int {
         for service in services { for _ in 0..<3 { _ = try await accounts.store.add(service) { _ in } } }
         var layout = WorkspaceLayout()
         build(&layout, project.path)
-        let file = JSONFile<WorkspaceLayout>(url: paths.layoutFile, version: 1)
-        try file.save(layout)
-        workbench = WorkbenchController(file: file, showsWindows: false, makeContent: { [unowned self] in make($0.kind) }, makeSidebar: { _ in NSView() })
+        let store = LayoutStore(paths: paths)
+        try store.save(layout)
+        workbench = WorkbenchController(store: store, showsWindows: false, makeContent: { [unowned self] in make($0.kind) })
         workbench.restore()
     }
 
@@ -97,11 +97,11 @@ private func childProcesses() -> Int {
             let session = TerminalSession()
             terminals[name ?? ""] = session
             return BenchPanel(kind, session.view) { await session.close() }
-        case let .git(project):
-            let model = GitLogModel(session: library.open(project)!)
+        case let .project(pane) where pane.view == .git:
+            let model = GitLogModel(session: library.open(pane.path)!)
             return BenchPanel(kind, NSHostingView(rootView: GitLogView(model: model))) { model.close() }
-        case let .file(project, path):
-            let model = FileViewerModel(session: library.open(project)!, path: path)
+        case let .project(pane):
+            let model = FileViewerModel(session: library.open(pane.path)!, path: pane.file!)
             return BenchPanel(kind, NSHostingView(rootView: FileView(model: model))) { model.close() }
         default: return BenchPanel(kind, NSHostingView(rootView: AccountsView(model: accounts)))
         }
@@ -128,10 +128,32 @@ private func childProcesses() -> Int {
 private func label(_ kind: PanelDescriptor.Kind) -> String {
     switch kind {
     case .terminal: "终端"
-    case .git: "Git 日志"
-    case .file: "Markdown"
+    case let .project(pane): pane.view == .git ? "Git 日志" : "Markdown"
     default: "账号"
     }
+}
+
+/// 1 MiB Markdown 与两千个提交的仓库。
+private func prepareProject(_ project: URL) throws {
+    try Data(markdownSample(bytes: 1 << 20).utf8).write(to: project.appendingPathComponent("a.md"))
+    var stream = ""
+    for index in 0..<2000 {
+        stream += "commit refs/heads/main\ncommitter A <a@x> \(1_700_000_000 + index * 60) +0000\ndata 6\n提交\nM 100644 inline f\(index % 50).txt\ndata 2\nx\n\n"
+    }
+    let git = Process()
+    git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    git.currentDirectoryURL = project
+    git.arguments = ["init", "-q", "-b", "main"]
+    try git.run(); git.waitUntilExit()
+    let load = Process(), input = Pipe()
+    load.executableURL = git.executableURL
+    load.currentDirectoryURL = project
+    load.arguments = ["fast-import", "--quiet"]
+    load.standardInput = input
+    try load.run()
+    input.fileHandleForWriting.write(Data(stream.utf8))
+    try input.fileHandleForWriting.close()
+    load.waitUntilExit()
 }
 
 /// 两个窗口、四个终端、Git、Markdown 与 12 个账号。用法：WorkspaceBench mixed [输出秒数，默认 60]
@@ -140,33 +162,13 @@ private func label(_ kind: PanelDescriptor.Kind) -> String {
         func panel(_ kind: PanelDescriptor.Kind) -> PanelDescriptor { PanelDescriptor(kind: kind) }
         let a = panel(.terminal(directory: "A")), b = panel(.terminal(directory: "B")), c = panel(.terminal(directory: "C"))
         layout.openWindow(a)
-        layout.insert(panel(.git(project: project)), at: .right, of: a.id)
+        layout.insert(panel(.project(ProjectPane(path: project, view: .git, section: .log))), at: .right, of: a.id)
         layout.insert(b, at: .bottom, of: a.id)
         layout.openWindow(c)
-        layout.insert(panel(.file(project: project, path: project + "/a.md")), at: .right, of: c.id)
+        layout.insert(panel(.project(ProjectPane(path: project, view: .files, file: project + "/a.md"))), at: .right, of: c.id)
         layout.insert(panel(.terminal(directory: "D")), at: .bottom, of: c.id)
         layout.insert(panel(.accounts), at: .bottom, of: c.id)
-    }, prepare: { project in
-        try Data(markdownSample(bytes: 1 << 20).utf8).write(to: project.appendingPathComponent("a.md"))
-        var stream = ""
-        for index in 0..<2000 {
-            stream += "commit refs/heads/main\ncommitter A <a@x> \(1_700_000_000 + index * 60) +0000\ndata 6\n提交\nM 100644 inline f\(index % 50).txt\ndata 2\nx\n\n"
-        }
-        let git = Process()
-        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        git.currentDirectoryURL = project
-        git.arguments = ["init", "-q", "-b", "main"]
-        try git.run(); git.waitUntilExit()
-        let load = Process(), input = Pipe()
-        load.executableURL = git.executableURL
-        load.currentDirectoryURL = project
-        load.arguments = ["fast-import", "--quiet"]
-        load.standardInput = input
-        try load.run()
-        input.fileHandleForWriting.write(Data(stream.utf8))
-        try input.fileHandleForWriting.close()
-        load.waitUntilExit()
-    })
+    }, prepare: prepareProject)
     let own = Bundle.main.executablePath!, names = ["A", "B", "C", "D"]
     for name in names { bench.terminals[name]!.launch(.loginShell(directory: nil)) }
     try await Task.sleep(for: .seconds(4))
@@ -184,7 +186,7 @@ private func label(_ kind: PanelDescriptor.Kind) -> String {
             window.setContentSize(NSSize(width: 1100 + CGFloat(index % 60) * 4, height: 700 + CGFloat(index % 60)))
             content.layoutSubtreeIfNeeded()
             layouts.append(milliseconds(since: start))
-            for panel in bench.workbench.layout.window(id)!.root.panels {
+            for panel in bench.workbench.layout.window(id)!.active.panels {
                 let start = ContinuousClock.now
                 draw(bench.workbench.content(panel.id)!.view)
                 panels[label(panel.kind), default: []].append(milliseconds(since: start))
@@ -270,6 +272,45 @@ private func label(_ kind: PanelDescriptor.Kind) -> String {
     print("退出后子进程 \(childProcesses())")
 }
 
+/// 三个标签页：终端与 Git 日志、终端与 1 MiB Markdown、终端与 12 个账号。用法：WorkspaceBench tabs
+@MainActor func runTabsBench() async throws {
+    let bench = try await BenchWorkbench({ layout, project in
+        func panel(_ kind: PanelDescriptor.Kind) -> PanelDescriptor { PanelDescriptor(kind: kind) }
+        let a = panel(.terminal(directory: "A")), b = panel(.terminal(directory: "B")), c = panel(.terminal(directory: "C"))
+        let window = layout.openWindow(a)
+        layout.insert(panel(.project(ProjectPane(path: project, view: .git, section: .log))), at: .right, of: a.id)
+        layout.addTab(b, in: window)
+        layout.insert(panel(.project(ProjectPane(path: project, view: .files, file: project + "/a.md"))), at: .right, of: b.id)
+        layout.addTab(c, in: window)
+        layout.insert(panel(.accounts), at: .right, of: c.id)
+    }, prepare: prepareProject)
+    let window = bench.workbench.layout.windows[0], content = bench.workbench.window(window.id)!.contentView!
+    // 首次显示时创建内容，单独计时。
+    var first: [Double] = []
+    for tab in window.tabs {
+        let start = ContinuousClock.now
+        bench.workbench.activateTab(tab.id)
+        content.layoutSubtreeIfNeeded()
+        draw(content)
+        first.append(milliseconds(since: start))
+    }
+    for session in bench.terminals.values { session.launch(.loginShell(directory: nil)) }
+    try await Task.sleep(for: .seconds(4))
+    var switches: [Double] = [], frames: [Double] = []
+    for index in 0..<300 {
+        let start = ContinuousClock.now
+        bench.workbench.activateTab(window.tabs[index % 3].id)
+        content.layoutSubtreeIfNeeded()
+        switches.append(milliseconds(since: start))
+        draw(content)
+        frames.append(milliseconds(since: start))
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    print(String(format: "切换标签页 300 次　切换与排版 P95 %.1f ms，连同整窗位图绘制 中位数 %.1f / P95 %.1f / 最长 %.1f ms；首次显示最长 %.1f ms",
+                 percentile(switches, 0.95), percentile(frames, 0.5), percentile(frames, 0.95), frames.max()!, first.max()!))
+    await bench.finish()
+}
+
 /// 核对回滚区内的序号连续、无串窗，且最后一行已到达。
 private func checkSequence(_ text: String, _ name: String) -> String {
     var previous: Int?, count = 0, problems = 0, end: Int?
@@ -331,8 +372,8 @@ func runStartupBench() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("workspace-startup-\(getpid())")
     defer { try? FileManager.default.removeItem(at: root) }
     var panel: TerminalPanel?
-    let workbench = WorkbenchController(file: JSONFile(url: root.appendingPathComponent("layout.json"), version: 1), showsWindows: false,
-                                        makeContent: { _ in let made = TerminalPanel(directory: nil); panel = made; return made }, makeSidebar: { _ in NSView() })
+    let workbench = WorkbenchController(store: LayoutStore(url: root.appendingPathComponent("layout-v2.json")), showsWindows: false,
+                                        makeContent: { _ in let made = TerminalPanel(directory: nil); panel = made; return made })
     var isReady = false
     workbench.restore()
     panel!.session.onNextOutput { isReady = true }

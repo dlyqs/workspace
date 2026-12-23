@@ -16,7 +16,10 @@ public final class TerminalPanel: PanelContent {
 
     public var view: NSView { session.view }
     public var title: String { session.title.isEmpty ? "终端" : session.title }
+    public var symbol: String { "terminal" }
     public var restorableKind: PanelDescriptor.Kind { .terminal(directory: currentDirectory) }
+    public var splitKind: PanelDescriptor.Kind { restorableKind }
+    public var hasEnded: Bool { if case .exited = session.state { true } else { false } }
     public var closeWarning: String? { session.foregroundProgram.map { "“\($0)”仍在运行" } }
 
     public var currentDirectory: String? {

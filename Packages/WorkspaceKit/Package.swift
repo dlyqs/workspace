@@ -46,7 +46,7 @@ let package = Package(
         .testTarget(name: "AccountsTests", dependencies: ["AccountsKit"]),
         .testTarget(name: "GitTests", dependencies: ["GitKit"]),
         .testTarget(name: "ReaderTests", dependencies: ["ReaderKit"]),
-        .testTarget(name: "ProjectTests", dependencies: ["ProjectKit", "ReaderKit", "GitKit", "WorkbenchKit", "WorkspaceApp"]),
+        .testTarget(name: "ProjectTests", dependencies: ["ProjectKit", "ReaderKit", "GitKit", "TerminalKit", "SSHKit", "WorkbenchKit", "WorkspaceApp"]),
         .testTarget(name: "TerminalTests", dependencies: ["TerminalKit", "WorkbenchKit"]),
         .testTarget(name: "SSHTests", dependencies: ["SSHKit", "SSHAskPass", "TerminalKit", "WorkbenchKit"]),
     ],

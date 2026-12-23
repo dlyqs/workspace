@@ -1,6 +1,6 @@
 # Workspace
 
-原生 macOS 工作台：多窗分屏、本地终端、SSH、项目与 Git、Markdown 阅读，以及 AI 账号额度。面向个人 Apple Silicon Mac，只在 macOS 27 上验证过。
+原生 macOS 工作台：标签页与平铺窗口、本地终端、SSH、项目与 Git、Markdown 阅读，以及 AI 账号额度。面向个人 Apple Silicon Mac，只在 macOS 27 上验证过。
 
 ## 构建与运行
 
@@ -23,14 +23,22 @@ WORKSPACE_SIGN_IDENTITY="Apple Development: ..." Scripts/build-app.sh
 
 | 操作 | 方法 |
 | --- | --- |
-| 新建终端、窗口 | ⌘T、⌘N |
+| 打开项目、服务器、终端或账号 | 点标签栏末尾的“窗口”（⌥⌘N），在新窗口中选择内容。或 ⌘P 搜索，⌘回车在新标签页打开 |
+| 添加、编辑、删除服务器 | 新窗口或新标签页的列表，后两项在服务器的“⋯”中 |
+| 新建、关闭标签页 | 标签栏的“＋”或 ⌘T、⇧⌘W |
+| 切换标签页 | ⌘1–⌘8，⌘9 为最后一个 |
+| 新建终端、macOS 窗口 | ⌘N、⇧⌘N |
+| 打开文件夹 | ⌘O |
+| 切换项目的终端、文件、Git | ⌥⌘1、⌥⌘2、⌥⌘3，或标题栏 |
+| 固定视图、作为项目打开 | 标题栏“⋯” |
 | 向右、向下分屏 | ⌘D、⇧⌘D |
-| 切换侧栏页：工作台、项目、提交 | ⌘1、⌘2、⌘3 |
-| 打开文件夹、Git 日志 | ⌘O、⌘9 |
-| 切换 Markdown 阅读、源码、并排 | ⇧⌘M，或面板右上角 |
+| 移动窗口 | 拖标题栏。放到边上为并排，中央为互换，最外缘占整列或整行 |
+| 移动焦点 | ⌥⌘ 方向键 |
+| 放大或还原、关闭窗口 | ⇧⌘↩、⌘W |
+| 切换 Markdown 阅读、源码、并排 | ⇧⌘M，或文件右上角 |
 | 在当前内容中查找 | ⌘F |
-| 连接 VPS | 工作台侧栏添加后点按 |
-| 查看账号额度 | 工作台侧栏打开“账号” |
+
+这里的“窗口”指标签页中平铺的一块，独立的系统窗口称为 macOS 窗口。布局会在重启后还原，服务器需点按后才重新连接。
 
 在访达中可对 `.md` 文件选择“打开方式 → Workspace”。
 
@@ -44,13 +52,19 @@ Markdown 只读。远程图片不会加载，原始 HTML 只显示文字，指�
 Scripts/test.sh
 ```
 
+图标由脚本绘制，修改后重新生成：
+
+```bash
+swift Scripts/make-icon.swift Assets/AppIcon.icns
+```
+
 性能基线（先执行 `Scripts/build-app.sh`）：
 
 ```bash
 Packages/WorkspaceKit/.build/release/WorkspaceBench mixed
 ```
 
-把 `mixed` 换成 `startup`、`reader`、`git`、`memory` 或 `idle` 可测其他场景，不带参数时测终端。`idle` 需要 5 分钟。
+把 `mixed` 换成 `startup`、`tabs`、`reader`、`git`、`memory` 或 `idle` 可测其他场景，不带参数时测终端。`idle` 需要 5 分钟。
 
 ## 清理数据
 
@@ -66,5 +80,6 @@ rm -r ~/Library/Application\ Support/Workspace
 
 - [架构与目录](docs/overview.md)
 - [实施计划与进度](docs/workbench-plan.md)
+- [多窗口界面改造计划](docs/window-redesign-plan.md)
 - [验收清单](docs/acceptance.md)
 - 第三方许可证：`dist/Workspace.app/Contents/Resources/ThirdPartyLicenses.txt`

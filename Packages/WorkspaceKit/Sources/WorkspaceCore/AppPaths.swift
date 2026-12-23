@@ -11,7 +11,9 @@ public struct AppPaths: Sendable {
         return AppPaths(root: support.appendingPathComponent("Workspace", isDirectory: true))
     }
 
-    public var layoutFile: URL { root.appendingPathComponent("layout.json") }
+    public var layoutFile: URL { root.appendingPathComponent("layout-v2.json") }
+    /// 第 1 版布局，只读。
+    public var legacyLayoutFile: URL { root.appendingPathComponent("layout.json") }
     public var sshProfilesFile: URL { root.appendingPathComponent("ssh-profiles.json") }
     public var projectsFile: URL { root.appendingPathComponent("projects.json") }
     public var accountsFile: URL { root.appendingPathComponent("accounts.json") }

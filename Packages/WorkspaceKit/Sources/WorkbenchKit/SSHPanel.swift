@@ -46,7 +46,15 @@ public final class SSHPanel: PanelContent {
 
     public var focusView: NSView { session.terminal.view }
     public var title: String { session.profile.name }
+    public var symbol: String { "server.rack" }
     public var restorableKind: PanelDescriptor.Kind { .ssh(profileID: session.profile.id) }
+    public var splitKind: PanelDescriptor.Kind { restorableKind }
+    public var hasEnded: Bool {
+        switch session.state {
+        case .ended, .failed: true
+        default: false
+        }
+    }
     public var closeWarning: String? { session.isActive ? "“\(session.profile.name)”的 SSH 连接仍在进行" : nil }
 
     public var status: PanelStatus? {

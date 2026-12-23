@@ -3,7 +3,7 @@ import Darwin
 import TerminalKit
 
 // 无窗口基线：真实 PTY → 解析 → 终端缓冲区。不含屏幕呈现，呈现延迟需在真机窗口中测量。
-// 用法：WorkspaceBench [吞吐量 MiB，默认 32]，或 WorkspaceBench git / reader / mixed / memory / idle / startup
+// 用法：WorkspaceBench [吞吐量 MiB，默认 32]，或 WorkspaceBench git / reader / mixed / tabs / memory / idle / startup
 
 @MainActor func pump(_ seconds: Double, until done: () -> Bool = { false }) {
     let end = Date(timeIntervalSinceNow: seconds)
@@ -90,6 +90,7 @@ case "memory":
     drawsBitmaps = false
     try await runMixedBench(seconds: 12)
 case "idle": try await runIdleBench(seconds: options.dropFirst().first.flatMap(Int.init) ?? 300)
+case "tabs": try await runTabsBench()
 case "startup": try runStartupBench()
 case "startup-child": try await runStartupChild()
 case "emit": emitSequence(options[1], seconds: Int(options[2])!)

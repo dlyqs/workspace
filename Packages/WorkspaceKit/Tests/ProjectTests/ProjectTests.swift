@@ -47,6 +47,12 @@ import WorkspaceCore
         return session
     }
 
+    func window(_ session: ProjectSession, _ pane: ProjectPane? = nil, open: @escaping @MainActor (ProjectPane) -> Void = { _ in }) -> ProjectWindowModel {
+        ProjectWindowModel(session: session, pane: pane ?? ProjectPane(path: session.path), library: library, host: ProjectWindowHost(
+            present: { [weak self] in self?.prompts.append($0) }, open: open, openTerminal: { _ in }, openExternally: { _ in },
+            confirmLink: { _, _ in }, changed: {}))
+    }
+
     func actions(_ session: ProjectSession) -> GitActions { GitActions(session: session) { [weak self] in self?.prompts.append($0) } }
 
     /// 等到确认框出现并确认。
@@ -100,6 +106,46 @@ import WorkspaceCore
             #expect(session.repository == nil && session.problem == nil)
             try await box.git("init", "-q")
             try await wait { session.repository != nil && session.snapshot.branch == "main" }
+        }
+    }
+
+    /// 仓库被删除后退回普通文件夹，重新初始化后恢复。
+    @Test func removedRepositoryFallsBackToFiles() async throws {
+        try await withFixture { box in
+            try await box.git("init", "-q")
+            try box.write("a.txt", "1\n")
+            let session = try await box.session(), window = box.window(session)
+            #expect(window.view == .terminal && window.availableViews == [.terminal, .files, .git])
+            window.select(.git)
+            #expect(window.view == .git && window.branch == "main")
+            // 仍在识别仓库时保留上次的视图。
+            let restored = box.window(session, ProjectPane(path: session.path, view: .git, isPinned: true))
+            #expect(restored.view == .git)
+            try FileManager.default.removeItem(at: box.project.appendingPathComponent(".git"))
+            try await wait { window.availableViews == [.terminal, .files] }
+            #expect(window.view == .files && restored.view == .files && window.branch == nil && session.status == nil)
+            try await box.git("init", "-q")
+            try await wait { window.view == .git && restored.view == .git }
+        }
+    }
+
+    /// 未信任的项目可以看文件、日志和分支，不能读取变更或执行写操作。
+    @Test func untrustedProjectsStayRestricted() async throws {
+        try await withFixture { box in
+            try await box.git("init", "-q")
+            try box.write("a.txt", "1\n")
+            try await box.commit("init")
+            try box.write("a.txt", "2\n")
+            let session = try await box.session(trusted: false), window = box.window(session)
+            window.show(.changes)
+            await session.reload(.all)
+            #expect(window.view == .git && session.status == nil && !session.isReady && !window.actions.canCommit)
+            window.log.reload()
+            await window.log.finishLoading()
+            #expect(window.log.rows.count == 1)
+            window.actions.requestTrust()
+            try await box.confirm(session)
+            try await wait { session.status?.changes.count == 1 }
         }
     }
 
@@ -405,10 +451,7 @@ import WorkspaceCore
             try box.write("源码/main.swift", (0..<30).map { $0 == 4 ? "let changed = true" : "let value\($0) = \($0) // 说明" }.joined(separator: "\n") + "\n")
             try box.write("未跟踪.txt", "x\n")
             let session = try await box.session(), actions = box.actions(session)
-            let host = ProjectWindowHost(present: { _ in }, chooseFolder: {}, openFile: { _, _, _ in }, openLog: { _ in }, showChange: { _, _ in },
-                                         openTerminal: { _ in }, currentFile: { nil }, openExternally: { _ in }, projectChanged: { _ in })
-            let window = ProjectWindowModel(library: box.library, host: host)
-            window.open(box.project.path)
+            let window = box.window(session)
             @MainActor func render(_ name: String, _ size: NSSize, _ view: some View) async throws {
                 let hosting = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
                 hosting.frame = NSRect(origin: .zero, size: size)
@@ -438,12 +481,24 @@ import WorkspaceCore
             try await render("log-wide", NSSize(width: 1100, height: 640), GitLogView(model: log))
             try await render("log-narrow", NSSize(width: 480, height: 640), GitLogView(model: log))
             await session.tree.reveal(box.project.path + "/源码/main.swift")
-            try await render("project", NSSize(width: 240, height: 360), ProjectSidebar(model: window))
+            window.showFile(box.project.path + "/源码/main.swift")
+            await window.viewer?.finishLoading()
+            #expect(window.view == .files)
+            try await render("files-wide", NSSize(width: 860, height: 420), ProjectFilesView(model: window))
+            try await render("files-narrow", NSSize(width: 420, height: 420), ProjectFilesView(model: window))
+            window.showsList = true
+            try await render("files-narrow-list", NSSize(width: 420, height: 420), ProjectFilesView(model: window))
             session.commit.set(try #require(session.status?.changes.first), selected: true)
             session.commit.message = "更新源码"
-            try await render("commit", NSSize(width: 260, height: 460), CommitSidebar(model: window))
-            try await render("branches", NSSize(width: 380, height: 440), BranchMenu(model: window, session: session, actions: actions))
-            try await render("toolbar", NSSize(width: 520, height: 40), ProjectToolbar(model: window))
+            window.show(.changes)
+            window.show(try #require(session.status?.changes.first))
+            await window.changes.finishLoading()
+            #expect(window.view == .git)
+            try await render("git-wide", NSSize(width: 860, height: 460), ProjectGitView(model: window))
+            try await render("git-narrow", NSSize(width: 420, height: 460), ProjectGitView(model: window))
+            window.showsList = true
+            try await render("git-narrow-list", NSSize(width: 420, height: 460), ProjectGitView(model: window))
+            try await render("branches", NSSize(width: 380, height: 440), BranchMenu(model: window, dismiss: {}))
             let viewer = ChangeViewerModel(session: session)
             viewer.show(try #require(session.status?.changes.first))
             await viewer.finishLoading()
@@ -456,7 +511,10 @@ import WorkspaceCore
             viewer.show(try #require(session.status?.changes(in: .conflicted).first))
             await viewer.finishLoading()
             try await render("conflict", NSSize(width: 760, height: 460), ChangeView(model: viewer, actions: actions, openExternally: { _ in }))
-            try await render("commit-conflict", NSSize(width: 260, height: 460), CommitSidebar(model: window))
+            window.show(try #require(session.status?.changes(in: .conflicted).first))
+            await window.changes.finishLoading()
+            try await render("git-conflict", NSSize(width: 860, height: 520), ProjectGitView(model: window))
+            window.close()
         }
     }
 }

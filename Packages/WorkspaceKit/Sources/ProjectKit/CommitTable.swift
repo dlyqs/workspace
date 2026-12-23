@@ -64,11 +64,6 @@ struct CommitTable: NSViewRepresentable {
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var parent: CommitTable?
         var isUpdating = false
-        private let formatter: DateFormatter = {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd HH:mm"
-            return formatter
-        }()
 
         func numberOfRows(in tableView: NSTableView) -> Int { parent?.rows.count ?? 0 }
 
@@ -100,7 +95,7 @@ struct CommitTable: NSViewRepresentable {
                 ])
                 return cell
             }()
-            cell.textField?.stringValue = column.identifier.rawValue == "author" ? row.commit.author : formatter.string(from: row.commit.date)
+            cell.textField?.stringValue = column.identifier.rawValue == "author" ? row.commit.author : GitText.time(row.commit.date)
             cell.toolTip = column.identifier.rawValue == "author" ? "\(row.commit.author) <\(row.commit.email)>" : nil
             return cell
         }

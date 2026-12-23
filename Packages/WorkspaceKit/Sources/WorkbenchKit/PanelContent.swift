@@ -14,17 +14,46 @@ public struct PanelStatus {
     }
 }
 
-/// 面板内容。生命周期跟随面板标识，移动、分屏和切换窗口都不会重建。
+/// 项目窗口标题栏所需的状态与操作。
+public struct PanelViews {
+    public var available: [ProjectView]
+    public var current: ProjectView
+    public var isPinned: Bool
+    public var branch: String?
+    public var select: @MainActor (ProjectView) -> Void
+    public var togglePin: @MainActor () -> Void
+    public var showBranches: @MainActor (_ anchor: NSView) -> Void
+
+    public init(available: [ProjectView], current: ProjectView, isPinned: Bool, branch: String?, select: @escaping @MainActor (ProjectView) -> Void,
+                togglePin: @escaping @MainActor () -> Void, showBranches: @escaping @MainActor (NSView) -> Void) {
+        self.available = available
+        self.current = current
+        self.isPinned = isPinned
+        self.branch = branch
+        self.select = select
+        self.togglePin = togglePin
+        self.showBranches = showBranches
+    }
+}
+
+/// 面板内容。生命周期跟随面板标识，移动、分屏和切换标签页都不会重建。首次显示时才创建。
 @MainActor
 public protocol PanelContent: AnyObject, Sendable {
     var view: NSView { get }
     var focusView: NSView { get }
     var title: String { get }
+    var symbol: String { get }
     var status: PanelStatus? { get }
+    /// 可切换视图的内容才有。
+    var views: PanelViews? { get }
     /// 写入布局文件的描述，例如终端的当前目录。
     var restorableKind: PanelDescriptor.Kind { get }
+    /// 从此面板分屏时打开的内容。
+    var splitKind: PanelDescriptor.Kind { get }
     /// 需要确认才能关闭的原因。
     var closeWarning: String? { get }
+    /// 程序已结束或连接已断开。
+    var hasEnded: Bool { get }
     var onChange: (() -> Void)? { get set }
     func activate()
     func systemDidWake()
@@ -33,8 +62,12 @@ public protocol PanelContent: AnyObject, Sendable {
 
 public extension PanelContent {
     var focusView: NSView { view }
+    var symbol: String { "macwindow" }
     var status: PanelStatus? { nil }
+    var views: PanelViews? { nil }
+    var splitKind: PanelDescriptor.Kind { .terminal(directory: nil) }
     var closeWarning: String? { nil }
+    var hasEnded: Bool { false }
     func activate() {}
     func systemDidWake() {}
     func close() async {}

@@ -1,5 +1,6 @@
 #!/bin/bash
-# 生成可本地运行的 dist/Workspace.app。只需命令行工具，不依赖 Xcode。
+# 生成可本地运行的 Workspace.app。只需命令行工具，不依赖 Xcode。
+# 用法：Scripts/build-app.sh [输出目录，默认 dist]。试用版放在 dist/preview，不影响正在运行的 dist/Workspace.app。
 # 固定签名身份可避免每次重编译后钥匙串重新询问：WORKSPACE_SIGN_IDENTITY="Apple Development: ..." Scripts/build-app.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,11 +10,13 @@ package=Packages/WorkspaceKit
 swift build -c release --package-path "$package"
 bin=$(swift build -c release --package-path "$package" --show-bin-path)
 
-app=dist/Workspace.app
+app="${1:-dist}/Workspace.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 cp "$bin/Workspace" "$app/Contents/MacOS/Workspace"
 cp "$bin/SSHAskPass" "$app/Contents/Helpers/SSHAskPass"
+# 由 Scripts/make-icon.swift 生成。
+cp Assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 # 随应用分发的第三方代码必须附带许可证。新增依赖时在此登记。
 checkouts="$package/.build/checkouts"
 {
@@ -27,6 +30,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>app.workspace.Workspace</string>
 <key>CFBundleName</key><string>Workspace</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleExecutable</key><string>Workspace</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>

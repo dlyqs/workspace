@@ -1,0 +1,59 @@
+#!/bin/bash
+# 生成可本地运行的 dist/Workspace.app。只需命令行工具，不依赖 Xcode。
+# 固定签名身份可避免每次重编译后钥匙串重新询问：WORKSPACE_SIGN_IDENTITY="Apple Development: ..." Scripts/build-app.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source Scripts/swiftpm-env.sh
+package=Packages/WorkspaceKit
+# 一次构建全部产物，分别构建会重复规划和编译。
+swift build -c release --package-path "$package"
+bin=$(swift build -c release --package-path "$package" --show-bin-path)
+
+app=dist/Workspace.app
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
+cp "$bin/Workspace" "$app/Contents/MacOS/Workspace"
+cp "$bin/SSHAskPass" "$app/Contents/Helpers/SSHAskPass"
+# 随应用分发的第三方代码必须附带许可证。新增依赖时在此登记。
+checkouts="$package/.build/checkouts"
+{
+  for entry in SwiftTerm/LICENSE swift-cmark/COPYING; do
+    printf '==== %s ====\n\n' "${entry%%/*}"; cat "$checkouts/$entry"; printf '\n\n'
+  done
+} > "$app/Contents/Resources/ThirdPartyLicenses.txt"
+cat > "$app/Contents/Info.plist" <<'P'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>app.workspace.Workspace</string>
+<key>CFBundleName</key><string>Workspace</string>
+<key>CFBundleExecutable</key><string>Workspace</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>CFBundleDocumentTypes</key><array><dict>
+  <key>CFBundleTypeName</key><string>Markdown 文档</string>
+  <key>CFBundleTypeRole</key><string>Viewer</string>
+  <key>LSHandlerRank</key><string>Alternate</string>
+  <key>LSItemContentTypes</key><array><string>net.daringfireball.markdown</string></array>
+</dict></array>
+<key>UTImportedTypeDeclarations</key><array><dict>
+  <key>UTTypeIdentifier</key><string>net.daringfireball.markdown</string>
+  <key>UTTypeDescription</key><string>Markdown 文档</string>
+  <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+  <key>UTTypeTagSpecification</key><dict>
+    <key>public.filename-extension</key><array><string>md</string><string>markdown</string></array>
+  </dict>
+</dict></array>
+</dict></plist>
+P
+identity="${WORKSPACE_SIGN_IDENTITY:--}"
+codesign --force --options runtime --sign "$identity" --identifier app.workspace.SSHAskPass "$app/Contents/Helpers/SSHAskPass"
+codesign --force --options runtime --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
+plutil -lint -s "$app/Contents/Info.plist"
+echo "$app"

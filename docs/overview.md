@@ -1,32 +1,48 @@
 # Workspace · macOS 工作台
 
-当前仓库只有规划文档。本文记录拟采用的架构、运行路径和维护边界。进度、验收和下一步统一见[实施计划](./workbench-plan.md)。Workspace 暂用仓库名。
+原生 macOS 工作台。已实现多窗分屏、本地终端、SSH、项目目录与 Git、Markdown 阅读，以及 ChatGPT、Claude 与 Cursor 的多账号额度。Gemini 尚未接通。本文记录架构、运行路径和维护边界。进度、验收和下一步统一见[实施计划](./workbench-plan.md)。Workspace 暂用仓库名。
 
 ## 运行环境
 
-面向个人 Mac 本地使用，首测 Apple Silicon，暂定 macOS 15+。使用 Xcode、Swift 6、Swift Package Manager。一个原生 .app，按需启动系统工具和官方客户端。考虑到交互式 shell、项目访问和子进程，首版按本机签名、非 App Sandbox 设计。发布、公证和 App Store 分发另行评估。
+面向个人 Mac 本地使用，首测 Apple Silicon，暂定 macOS 15+。使用 Swift 6 与 Swift Package Manager，只需命令行工具，不要求安装 Xcode。一个原生 .app，按需启动系统工具和官方客户端。考虑到交互式 shell、项目访问和子进程，首版按本机签名、非 App Sandbox 设计。发布、公证和 App Store 分发另行评估。
 
-| 拟建路径 | 职责 | 维护要点 |
+```bash
+Scripts/build-app.sh   # 生成 dist/Workspace.app
+Scripts/test.sh        # 构建并运行全部测试
+```
+
+直接使用 `swift build` 前先执行 `source Scripts/swiftpm-env.sh`。
+
+| 路径 | 职责 | 维护要点 |
 | --- | --- | --- |
-| `Workspace.xcodeproj`、`App/` | 应用入口、窗口、菜单、装配和签名 | 新面板向注册表声明类型，窗口只持有布局与会话标识 |
-| `Packages/WorkspaceKit/Sources/Core/` | 布局树、进程生命周期、Keychain 封装、存储 | 只共享跨功能约定，避免把终端字节和 Git 日志送入全局状态 |
-| `…/Workbench/`、`…/Terminal/`、`Helpers/SSHAskPass/` | AppKit 分屏、SwiftTerm、PTY、OpenSSH、一次性密码应答 | 调整布局保留 PTY，关闭时回收子进程。首次主机验证与密码提示分开处理 |
-| `…/Projects/`、`…/Git/` | 文件树、仓库监听、历史图、Diff、提交和分支操作 | 目录按需枚举。按真实工作树区分状态，按共用 Git 目录串行写入 |
-| `…/Reader/` | Markdown 源码与阅读视图 | Swift Markdown 在后台解析，TextKit 2 分块排版。源文件只读 |
-| `…/Accounts/`、`…/Providers/` | 账号绑定、额度快照、四个独立数据源 | 由官方客户端或允许的授权途径登录。先核对账号，再更新该账号的快照 |
-| `Packages/WorkspaceKit/Tests/`、`Tests/Fixtures/`、`Benchmarks/` | 无界面测试、临时仓库、合成脱敏数据、性能基线 | 禁止放入真实登录态、终端记录、私有代码或 VPS 信息 |
+| `…/WorkspaceApp/` | 应用入口、菜单、VPS 界面、账号与项目面板容器、装配 | 界面状态放在 `@Observable` 模型，不用 `@State` |
+| `…/WorkspaceCore/` | 布局树、子进程、可信程序查找、账号模型、JSON 存储 | 布局变化只在 `WorkspaceLayout` 中完成。只共享跨功能约定 |
+| `…/WorkbenchKit/` | 窗口、分屏、面板容器、SSH 会话与 VPS 列表 | 新面板实现 `PanelContent`，窗口只呈现布局，不持有会话 |
+| `…/TerminalKit/` | SwiftTerm 视图、PTY、进程回收 | `TerminalGuardian` 拦截剪贴板与链接，升级 SwiftTerm 后须重跑测试 |
+| `…/SSHKit/`、`…/SSHAskPass/` | 连接参数、钥匙串、提示分类、一次性应答 | 主机核对与密码提示分开处理，只有完全匹配的提示可自动填充 |
+| `…/GitKit/` | Git 命令、状态、日志、差异、提交、同步、合并与变基 | 不含界面。写操作必须经过 `exclusively`，写入前核对用户看到的状态 |
+| `…/ProjectKit/` | 项目会话、目录、日志、提交侧栏、分支菜单、差异与冲突界面 | 写操作只经 `ProjectSession.perform`，确认框统一用 `OperationPrompt` |
+| `…/ReaderKit/` | Markdown 解析、原生排版、本地图片、链接去向 | 只用迭代遍历语法树，防止恶意嵌套耗尽栈。升级 swift-cmark 后重跑 `ReaderTests` |
+| `…/AccountsKit/` | 账号绑定、刷新调度、SQLite 历史、排序和总览界面 | 各服务只实现 `AccountProvider`。界面按行观察，避免整表重绘 |
+| `…/ProviderOpenAI/` | Codex app-server 协议、登录、刷新、登出 | 先核对配置目录与身份，再更新该账号 |
+| `…/ProviderClaude/` | Claude Code 账号命令与 `get_usage` 控制请求 | 该接口为实验性，升级客户端后重跑 `ClaudeTests`。禁止发送用户消息 |
+| `…/ProviderCursor/` | 官方 Grok Build CLI 的登录、身份和用量命令 | `HOME` 与 `GROK_HOME` 都要隔离。登录存于文件，添加前须告知用户 |
+| `…/WorkspaceBench/` | 无界面性能基线，场景见[说明](../README.md#测试与性能) | 不含屏幕呈现。改动性能相关代码后重测对应场景 |
+| `Packages/WorkspaceKit/Tests/` | 无界面测试、合成数据、本机 SSH 端点 | 禁止放入真实登录态、终端记录、私有代码或 VPS 信息 |
+| Gemini | 未接通 | 见[实施计划](./workbench-plan.md) |
 
-上表的 `…/` 代表 `Packages/WorkspaceKit/Sources/`。包内按职责划分目标，外部依赖只给使用它的目标引入，锁定通过验证的版本。
+上表的 `…/` 代表 `Packages/WorkspaceKit/Sources/`。外部依赖只给使用它的目标引入，锁定通过验证的版本。
 
 ## 关键数据流
 
 - **窗口** — 每个窗口拥有独立的分屏树和焦点。面板可在窗口间移动。会话按稳定 ID 管理，切换文件或分屏不重启进程。重启只恢复布局和路径，远程连接由用户点击恢复。
 - **终端** — 键盘与 PTY 双向传输，后台处理 I/O，遵循终端库的线程约束合并屏幕更新。高速输出时施加背压，限制回滚缓存，避免丢弃控制序列。SSH 通过系统客户端校验主机后才可请求对应密钥串条目。
-- **项目** — 文件事件和 Git 命令完成事件合并刷新。多个面板复用仓库只读快照。写操作前重新检查 HEAD、索引和工作区，写后统一失效。Markdown 面板可从项目树或系统打开文件。
+- **项目** — 每个窗口有一个当前项目，同一项目的所有窗口和面板共用一份会话。文件事件和 Git 命令完成事件合并刷新。未受信任的项目不读取工作树状态，也不执行仓库配置中的程序。写操作前重新检查 HEAD 和索引，写后按仓库实际状态刷新。
+- **Markdown** — 后台读取并解析，按段送到主线程。源码与阅读视图共用一个以源码行表示的位置，只有用户滚动或跳转才会改变它。文件内容不可信：不执行 HTML，不加载远程资源，越出项目的目标须用户确认。
 - **账号** — 添加账号创建独立配置，经过官方登录和身份核验后保存绑定。手动刷新、定时刷新和唤醒共用任务队列，同账号只发一次请求。共享额度按服务、账号、工作区、额度池和周期去重。过期保留上次成功时间，明确标记陈旧。
 
 ## 数据与诊断
 
-应用支持目录下保存带版本的布局 JSON 和 SQLite 账号快照，默认只留必要的本机历史。SSH 密码放系统 Keychain，AI 登录材料由各官方渠道管理。不读取默认 CLI 配置中的秘密，不收集浏览器 Cookie，不记录命令、文件正文、账号明文或授权响应。不引入常驻服务器、后台守护或遥测。
+`~/Library/Application Support/Workspace/` 保存带版本的布局、VPS 配置、账号索引和最近项目（路径、信任与展开状态），仅当前用户可读。账号索引只含别名、脱敏邮箱和加盐摘要。`accounts.sqlite` 保存最新额度和 90 天内的变化，解绑时删除对应内容。`Accounts/<账号 ID>/` 是各官方客户端的独立配置目录，删除前应先在应用内解绑，否则钥匙串条目会残留。`Runtime/grok/` 是 Grok Build CLI 解包的程序文件，可随时删除。SSH 密码放系统 Keychain，AI 登录材料由各官方渠道管理。不读取默认 CLI 配置中的秘密，不收集浏览器 Cookie，不记录命令、文件正文、账号明文或授权响应。不引入常驻服务器、后台守护或遥测。
 
 默认用 Swift Testing、独立测试进程、临时 bare 仓库和受控 PTY 验证。使用 OSLog 和 signpost 记录耗时、计数及脱敏错误。遵守用户约束，助手不启动图形界面，不运行 Playwright、界面自动化或 Computer Use。真实登录、界面对照及可见性能由用户在本机完成，证据要求见计划。

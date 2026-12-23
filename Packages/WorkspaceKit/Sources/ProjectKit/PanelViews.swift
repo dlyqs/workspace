@@ -1,0 +1,349 @@
+import AppKit
+import GitKit
+import ReaderKit
+import SwiftUI
+
+struct DiffStateView: View {
+    let state: DiffState
+    let identity: String
+    let emptyText: String
+    let loadAll: () -> Void
+
+    var body: some View {
+        switch state {
+        case .empty: ContentUnavailableView(emptyText, systemImage: "doc.text.magnifyingglass").frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .loading: ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case let .message(text): Text(text).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case let .text(content, _, isTruncated):
+            VStack(spacing: 0) {
+                CodeView(content: content, identity: identity)
+                if isTruncated {
+                    Divider()
+                    HStack {
+                        Text("差异较大，只显示开头部分").foregroundStyle(.secondary)
+                        Button("加载全部", action: loadAll)
+                    }
+                    .font(.callout).padding(6)
+                }
+            }
+        }
+    }
+}
+
+private struct PathHeader: View {
+    let change: GitFileChange
+    let state: DiffState
+    var area = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ChangeLetter(change: change)
+            Text(change.originalPath.map { "\($0) → \(change.path)" } ?? change.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            if area { Text(GitText.name(change.area)).foregroundStyle(.secondary).fixedSize() }
+            Spacer(minLength: 0)
+            if case let .text(_, summary, _) = state { Text(summary).monospacedDigit().foregroundStyle(.secondary).fixedSize() }
+        }
+        .font(.callout).padding(.horizontal, 10).padding(.vertical, 5)
+    }
+}
+
+/// 工作区变更面板。
+public struct ChangeView: View {
+    let model: ChangeViewerModel
+    let actions: GitActions
+    let openExternally: (String) -> Void
+
+    public init(model: ChangeViewerModel, actions: GitActions, openExternally: @escaping (String) -> Void) {
+        self.model = model
+        self.actions = actions
+        self.openExternally = openExternally
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if let change = model.change {
+                PathHeader(change: change, state: model.state, area: true)
+                Divider()
+                if let conflict = model.conflict, change.area == .conflicted {
+                    ConflictView(change: change, conflict: conflict, session: model.session, actions: actions) {
+                        openExternally(model.session.absolutePath(change.path))
+                    }
+                } else {
+                    DiffStateView(state: model.state, identity: "\(change.area)\(change.path)", emptyText: "没有内容") { model.loadAll() }
+                }
+            } else {
+                ContentUnavailableView("没有选中的文件", systemImage: "plus.forwardslash.minus", description: Text("在“提交”侧栏中选择文件查看差异。"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .onChange(of: model.session.status) { model.statusChanged() }
+    }
+}
+
+/// 冲突文件的双方版本与当前结果。
+private struct ConflictView: View {
+    let change: GitFileChange
+    let conflict: ChangeViewerModel.Conflict
+    let session: ProjectSession
+    let actions: GitActions
+    let openExternally: () -> Void
+
+    var body: some View {
+        let sides = GitText.sides(session.snapshot)
+        VStack(spacing: 0) {
+            HStack {
+                Text(GitText.conflict(change.conflictCode)).foregroundStyle(.secondary)
+                if let note = conflict.note { Text(note).foregroundStyle(.orange) }
+                Spacer(minLength: 0)
+                Button("用默认程序编辑", action: openExternally)
+                Button("标记为已解决") { actions.markResolved(change) }.disabled(!session.isReady)
+            }
+            .font(.callout).padding(8)
+            Divider()
+            VSplitView {
+                HSplitView {
+                    side("左侧：\(sides.ours)", conflict.ours, missing: "此方没有该文件", .ours)
+                    side("右侧：\(sides.theirs)", conflict.theirs, missing: "此方没有该文件", .theirs)
+                }
+                .frame(minHeight: 100)
+                side("结果：工作树中的当前内容", conflict.result, missing: "工作树中没有该文件", nil).frame(minHeight: 100)
+            }
+        }
+    }
+
+    private func side(_ title: String, _ content: CodeContent?, missing: String, _ choice: GitConflictSide?) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(title).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if let choice { Button("采用") { actions.resolve(change, using: choice) }.controlSize(.small).disabled(!session.isReady) }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            Divider()
+            if let content { CodeView(content: content, identity: "\(title)\(change.path)") } else {
+                Text(conflict.note == nil ? missing : "无法显示").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: 140, maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 只读文件面板。
+public struct FileView: View {
+    @Bindable var model: FileViewerModel
+
+    public init(model: FileViewerModel) { self.model = model }
+
+    public var body: some View {
+        Group {
+            switch model.state {
+            case .loading: ProgressView().controlSize(.small)
+            case let .message(text): Text(text).foregroundStyle(.secondary)
+            case let .text(content, isTruncated):
+                VStack(spacing: 0) {
+                    if let markdown = model.markdown {
+                        markdownBar(markdown)
+                        Divider()
+                        MarkdownPane(content: content, source: markdown, mode: model.mode, identity: model.path,
+                                     resources: model.resources, jump: model.jump, onLink: { model.follow($0) })
+                    } else {
+                        CodeView(content: content, identity: model.path)
+                    }
+                    if isTruncated {
+                        Divider()
+                        Text("文件较大，只显示前 10 MiB").font(.callout).foregroundStyle(.secondary).padding(6)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func markdownBar(_ markdown: MarkdownSource) -> some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(Array(markdown.headings.prefix(300).enumerated()), id: \.offset) { _, heading in
+                    Button(String(repeating: "    ", count: heading.level - 1) + (heading.title.isEmpty ? "（无标题）" : String(heading.title.prefix(60)))) {
+                        model.jump(to: heading)
+                    }
+                }
+            } label: { Label("目录", systemImage: "list.bullet.indent") }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(markdown.headings.isEmpty)
+            Spacer(minLength: 0)
+            Picker("显示方式", selection: $model.mode) {
+                ForEach(MarkdownMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
+}
+
+/// Git 日志面板：分支、提交列表、详情和差异。窄窗先收起分支，再把详情移到列表下方。
+public struct GitLogView: View {
+    @Bindable var model: GitLogModel
+
+    public init(model: GitLogModel) { self.model = model }
+
+    public var body: some View {
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                filters(isNarrow: geometry.size.width < 560)
+                Divider()
+                content(width: geometry.size.width)
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .onAppear { model.reload() }
+        .onChange(of: model.session.snapshot) { model.reload() }
+        .onChange(of: model.session.isLoaded) { model.reload() }
+        // 输入时稍等片刻，避免每个字都查询一遍历史。
+        .onChange(of: model.query) { old, new in model.reload(delay: old.scope == new.scope ? .milliseconds(300) : .zero) }
+    }
+
+    private var snapshot: GitSnapshot { model.session.snapshot }
+
+    private func filters(isNarrow: Bool) -> some View {
+        HStack(spacing: 8) {
+            Menu {
+                Button("全部分支") { model.query.scope = .all }
+                Button("当前分支") { model.query.scope = .head }
+                Divider()
+                ForEach(snapshot.refs(.local)) { ref in Button(ref.shortName) { model.query.scope = .ref(ref.name) } }
+                Menu("远程") { ForEach(snapshot.refs(.remote)) { ref in Button(ref.shortName) { model.query.scope = .ref(ref.name) } } }
+            } label: { Text(scopeName).lineLimit(1).truncationMode(.middle) }
+                .frame(maxWidth: 160).fixedSize()
+            TextField("筛选", text: $model.query.text, prompt: Text("说明或提交编号")).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
+            TextField("作者", text: $model.query.author, prompt: Text("作者")).textFieldStyle(.roundedBorder).frame(maxWidth: isNarrow ? 90 : 140)
+            Spacer(minLength: 0)
+            if model.isLoading { ProgressView().controlSize(.small) }
+            if let problem = model.problem ?? model.session.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).lineLimit(1).help(problem)
+            }
+        }
+        .labelsHidden().controlSize(.small).padding(.horizontal, 10).padding(.vertical, 6)
+    }
+
+    private var scopeName: String {
+        switch model.query.scope {
+        case .all: "全部分支"
+        case .head: "当前分支"
+        case let .ref(name): snapshot.refs.first { $0.name == name }?.shortName ?? "分支已删除"
+        }
+    }
+
+    @ViewBuilder private func content(width: CGFloat) -> some View {
+        VSplitView {
+            Group {
+                if width >= 620 {
+                    HSplitView {
+                        if width >= 900 { branches.frame(minWidth: 130, idealWidth: 170, maxWidth: 260) }
+                        log.frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity).layoutPriority(1)
+                        if model.selection != nil { details.frame(minWidth: 200, idealWidth: 260, maxWidth: 420) }
+                    }
+                } else {
+                    VSplitView {
+                        log.frame(minHeight: 90, maxHeight: .infinity)
+                        if model.selection != nil { details.frame(minHeight: 80, idealHeight: 140) }
+                    }
+                }
+            }
+            .frame(minHeight: 140)
+            if let file = model.file {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        PathHeader(change: file, state: model.diff)
+                        Button("关闭差异", systemImage: "xmark") { model.select(nil as GitFileChange?) }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless).padding(.trailing, 10)
+                    }
+                    Divider()
+                    DiffStateView(state: model.diff, identity: "\(model.selection ?? "")\(model.parent ?? "")\(file.path)", emptyText: "没有内容") {
+                        model.select(file, limit: 64 << 20)
+                    }
+                }
+                .frame(minHeight: 120, idealHeight: 260)
+            }
+        }
+    }
+
+    private var branches: some View {
+        List(selection: Binding<GitLogQuery.Scope?>(get: { model.query.scope }, set: { if let scope = $0 { model.query.scope = scope } })) {
+            Text("全部分支").tag(GitLogQuery.Scope.all).listRowSeparator(.hidden)
+            Text("当前分支").tag(GitLogQuery.Scope.head).listRowSeparator(.hidden)
+            ForEach([(GitRef.Kind.local, "本地"), (.remote, "远程"), (.tag, "标签")], id: \.1) { kind, title in
+                let refs = snapshot.refs(kind)
+                if !refs.isEmpty {
+                    Section(title) {
+                        ForEach(refs) { ref in
+                            Text(ref.shortName).fontWeight(kind == .local && ref.shortName == snapshot.branch ? .semibold : .regular)
+                                .lineLimit(1).truncationMode(.middle).help(ref.shortName).tag(GitLogQuery.Scope.ref(ref.name)).listRowSeparator(.hidden)
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.inset).environment(\.defaultMinListRowHeight, 20)
+    }
+
+    @ViewBuilder private var log: some View {
+        if model.rows.isEmpty, !model.isLoading, model.session.isLoaded {
+            ContentUnavailableView(
+                model.session.repository == nil ? "不是 Git 仓库" : model.query.isFiltered ? "没有匹配的提交" : "还没有提交", systemImage: "clock")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            CommitTable(rows: model.rows, refs: Dictionary(grouping: snapshot.refs, by: \.commit), head: snapshot.head, branch: snapshot.branch,
+                        selection: model.selection, onSelect: { model.select($0 as String?) }, onReachEnd: { model.loadMore() })
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let details = model.details {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(details.message).fixedSize(horizontal: false, vertical: true)
+                        Group {
+                            Text(details.commit.id).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                            Text("\(details.commit.author) <\(details.commit.email)>，\(details.commit.date.formatted(date: .numeric, time: .shortened))")
+                            if details.committer != details.commit.author {
+                                Text("由 \(details.committer) 提交于 \(details.commitDate.formatted(date: .numeric, time: .shortened))")
+                            }
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                }
+                .frame(maxHeight: 130).fixedSize(horizontal: false, vertical: true)
+                if details.commit.parents.count > 1 {
+                    Picker("对比", selection: Binding(get: { model.parent ?? "" }, set: { model.compare(with: $0) })) {
+                        ForEach(Array(details.commit.parents.enumerated()), id: \.element) { index, parent in
+                            Text("父提交 \(index + 1)　\(parent.prefix(8))").tag(parent)
+                        }
+                    }
+                    .controlSize(.small).padding(.horizontal, 10).padding(.bottom, 6)
+                }
+            }
+            Divider()
+            List(selection: Binding<GitFileChange.ID?>(get: { model.file?.id }, set: { id in model.select(model.files.first { $0.id == id }) })) {
+                ForEach(model.files) { file in
+                    HStack(spacing: 6) {
+                        ChangeLetter(change: file)
+                        Text((file.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                        Text((file.path as NSString).deletingLastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                    }
+                    .help(file.originalPath.map { "\($0) → \(file.path)" } ?? file.path)
+                    .tag(file.id).listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.inset).environment(\.defaultMinListRowHeight, 20)
+        }
+    }
+}

@@ -21,6 +21,8 @@ public struct AppPaths: Sendable {
     /// 官方客户端解包的程序文件，不含账号数据，可随时删除。
     public var grokRuntimeDirectory: URL { root.appendingPathComponent("Runtime/grok", isDirectory: true) }
     public var accountsDirectory: URL { root.appendingPathComponent("Accounts", isDirectory: true) }
+    /// 读取本机默认登录时运行官方客户端的空目录，避免读到项目配置。
+    public var localProbeDirectory: URL { root.appendingPathComponent("Runtime/probe", isDirectory: true) }
 
     public static func createPrivateDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(

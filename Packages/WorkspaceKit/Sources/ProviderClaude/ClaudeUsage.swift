@@ -9,6 +9,7 @@ enum ClaudeWire {
         var configDirectory: String?
         var email: String?
         var orgId: String?
+        var orgName: String?
         var subscriptionType: String?
     }
 
@@ -40,7 +41,7 @@ enum ClaudeWire {
 
     /// 金额单位为该货币的最小单位。
     struct ExtraUsage: Decodable {
-        var isEnabled: Bool
+        var isEnabled: Bool?
         var monthlyLimit: Double?
         var usedCredits: Double?
         var utilization: Double?
@@ -100,7 +101,7 @@ extension ClaudeWire.RateLimits {
         add(sevenDayOAuthApps, pool: "oauth-apps", name: "第三方应用", .week)
 
         let spending = extraUsage.flatMap { extra -> SpendingLimit? in
-            guard extra.isEnabled else { return nil }
+            guard extra.isEnabled == true else { return nil }
             return SpendingLimit(used: extra.usedCredits.map { Self.money($0, extra.currency) },
                                  limit: extra.monthlyLimit.map { Self.money($0, extra.currency) },
                                  usedPercent: extra.utilization, resetsAt: nil)

@@ -11,11 +11,13 @@ Scripts/build-app.sh
 open dist/Workspace.app
 ```
 
-构建脚本默认使用临时签名，每次重新构建后钥匙串可能再次询问授权。固定签名身份可避免：
+默认使用临时签名，系统会把每次构建都当成新应用，读取 Claude 与 Cursor 应用的授权随之失效。先运行一次下面的命令，之后重新构建也不必再输密码：
 
 ```bash
-WORKSPACE_SIGN_IDENTITY="Apple Development: ..." Scripts/build-app.sh
+Scripts/setup-signing.sh
 ```
+
+它生成一个只用于本机构建的签名证书，放在 `~/Library/Application Support/Workspace Signing`，不加入系统信任，也不改动登录钥匙串。私钥可由当前用户的程序使用，请勿拷贝或提交。已有开发者证书时，可改用 `WORKSPACE_SIGN_IDENTITY` 指定。
 
 应用未公证，只适合在构建它的 Mac 上使用。
 
@@ -46,6 +48,14 @@ WORKSPACE_SIGN_IDENTITY="Apple Development: ..." Scripts/build-app.sh
 
 Markdown 只读。远程图片不会加载，原始 HTML 只显示文字，指向项目之外的链接和图片需要确认。
 
+### 账号额度
+
+本机的 ChatGPT（含 Codex）、Claude Code、Claude 应用、Cursor 应用和 Antigravity 登录后，账号会自动出现，无需在网页中登录。应用中换了账号，新账号自动加入，旧账号保留最后一次数据。
+
+首次读取 Claude 和 Cursor 应用时，点“允许”，再在系统提示中输入 Mac 登录密码。之后由本应用记住授权，不再询问。应用从不接触或保存你的登录密码。如果想在换号后仍更新旧账号，在它的“⋯”中选“单独登录以保持更新”（Antigravity 除外）。
+
+Antigravity 的额度经官方命令行读取，需要 1.5.22 或更高版本。可用 `brew upgrade --cask antigravity-cli` 更新。装有 JetBrains IDE 的 Antigravity 插件时，会自动使用它附带的版本。
+
 ## 测试与性能
 
 ```bash
@@ -68,10 +78,16 @@ Packages/WorkspaceKit/.build/release/WorkspaceBench mixed
 
 ## 清理数据
 
-先在应用内逐个解绑账号、删除 VPS，这样会一并删除钥匙串条目。然后退出应用，再删除数据目录：
+先在应用内逐个移除账号、删除 VPS，这样会一并删除钥匙串条目。然后退出应用，再删除数据目录：
 
 ```bash
 rm -r ~/Library/Application\ Support/Workspace
+```
+
+再删除记住的授权，Claude 和 Cursor 各一条，因此运行两次：
+
+```bash
+security delete-generic-password -s app.workspace.safe-storage
 ```
 
 项目文件和仓库不受影响。

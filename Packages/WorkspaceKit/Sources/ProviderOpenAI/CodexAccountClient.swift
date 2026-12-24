@@ -94,6 +94,11 @@ public struct CodexAccountClient: AccountProvider {
         try await withServer(home: home) { try await read($0, home: home) }
     }
 
+    /// 读取用户自己的配置目录。不改动其权限，也不要求凭据存于钥匙串。
+    func readExisting(home: URL) async throws -> AccountReading {
+        try await withServer(home: home, isOwned: false) { try await query($0) }
+    }
+
     public func signOut(home: URL) async throws {
         try await withServer(home: home) { server in
             let _: Ignored = try await server.request("account/logout", timeout: requestTimeout)
@@ -105,6 +110,10 @@ public struct CodexAccountClient: AccountProvider {
         guard !FileManager.default.fileExists(atPath: home.appendingPathComponent("auth.json").path) else {
             throw CodexError.plaintextCredential
         }
+        return try await query(server)
+    }
+
+    private func query(_ server: CodexAppServer) async throws -> AccountReading {
         let response: CodexWire.AccountResponse = try await server.request(
             "account/read", ["refreshToken": false], timeout: requestTimeout)
         guard let account = response.account else { throw CodexError.notSignedIn }
@@ -115,13 +124,14 @@ public struct CodexAccountClient: AccountProvider {
             userID: userID,
             workspaceID: limits.accountId ?? response.workspaceRouting?.chatgptAccountId,
             email: account.email,
+            workspaceName: account.workspaceName,
             snapshot: limits.snapshot(accountPlan: account.planType, sampledAt: Date()))
     }
 
     private func withServer<Result: Sendable>(
-        home: URL, _ body: @Sendable (CodexAppServer) async throws -> Result
+        home: URL, isOwned: Bool = true, _ body: @Sendable (CodexAppServer) async throws -> Result
     ) async throws -> Result {
-        try AppPaths.createPrivateDirectory(home)
+        if isOwned { try AppPaths.createPrivateDirectory(home) }
         let server = CodexAppServer(transport: try launch(home))
         do {
             try await server.start(expectedHome: home)

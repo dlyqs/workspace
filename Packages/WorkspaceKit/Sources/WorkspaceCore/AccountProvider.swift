@@ -5,9 +5,11 @@ public struct AccountReading: Sendable {
     public var userID: String
     public var workspaceID: String?
     public var email: String?
+    public var workspaceName: String?
     public var snapshot: QuotaSnapshot
 
-    public init(userID: String, workspaceID: String?, email: String?, snapshot: QuotaSnapshot) {
+    public init(userID: String, workspaceID: String?, email: String?, workspaceName: String? = nil, snapshot: QuotaSnapshot) {
+        self.workspaceName = workspaceName
         self.userID = userID
         self.workspaceID = workspaceID
         self.email = email
@@ -37,6 +39,10 @@ public enum AccountFailure: Error, Equatable, Sendable {
     case loginInProgress
     case untrustedLoginURL
     case serviceUnavailable
+    /// 读取桌面应用的登录需要用户在钥匙串提示中允许。
+    case consentRequired
+    /// 桌面应用保存的登录已过期，由该应用自行续期后恢复。
+    case waitingForClient
 }
 
 /// 单个服务的官方渠道。每次操作只使用传入的独立目录，不保留常驻进程。

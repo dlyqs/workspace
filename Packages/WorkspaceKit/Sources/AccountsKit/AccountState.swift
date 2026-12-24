@@ -31,16 +31,50 @@ public struct AccountState: Equatable, Sendable, Identifiable {
     /// 最近一次尝试的时间，含失败。
     public var lastAttempt: Date?
     public var consecutiveFailures = 0
+    /// 本机当前登录着该账号的客户端。
+    public var clients: [LocalClient] = []
     public var id: UUID { record.id }
+    /// 只在本机客户端登录期间才能刷新的账号，现已退出或换号。保留最后一次数据，等再次登录。
+    public var isDormant: Bool { clients.isEmpty && !record.ownsLogin }
+    /// 等待用户授权读取的桌面应用。
+    var consentClient: LocalClient? {
+        status == .failed(.consentRequired) ? clients.first { $0 == .claudeApp || $0 == .cursorApp } : nil
+    }
 
     public init(record: AccountRecord, status: AccountStatus = .idle, snapshot: QuotaSnapshot? = nil,
-                lastAttempt: Date? = nil, consecutiveFailures: Int = 0) {
+                lastAttempt: Date? = nil, consecutiveFailures: Int = 0, clients: [LocalClient] = []) {
         self.record = record
         self.status = status
         self.snapshot = snapshot
         self.lastAttempt = lastAttempt
         self.consecutiveFailures = consecutiveFailures
+        self.clients = clients
     }
+}
+
+/// 一个本机客户端的读取情况。读取成功后数据归入对应账号，这里只记录关联和未能归入的原因。
+public struct LocalClientState: Equatable, Sendable, Identifiable {
+    public var client: LocalClient
+    /// 最近一次看到的登录，未登录时为空。
+    var login: LocalLogin?
+    public var account: UUID?
+    public var failure: AccountFailure?
+    public var isReading = false
+    /// 用户移除过该账号，不再自动加入。
+    public var isIgnored = false
+    var lastAttempt: Date?
+    var consecutiveFailures = 0
+    public var id: LocalClient { client }
+
+    public init(client: LocalClient, login: LocalLogin? = nil, account: UUID? = nil, failure: AccountFailure? = nil) {
+        self.client = client
+        self.login = login
+        self.account = account
+        self.failure = failure
+    }
+
+    /// 已登录但读不出额度，又不知道属于哪个账号，需要单独告诉用户。
+    public var needsAttention: Bool { login != nil && account == nil && !isIgnored && failure != nil && failure != .signedOut }
 }
 
 public enum Availability: Equatable, Sendable {
@@ -91,7 +125,8 @@ public enum AccountOrder: Hashable, Sendable, CaseIterable {
             .map(\.account)
         }
         switch self {
-        case .added: return accounts
+        // 正在使用的账号排在前面。
+        case .added: return accounts.filter { !$0.clients.isEmpty } + accounts.filter(\.clients.isEmpty)
         case .remainingFiveHours: return ranked(.fiveHours) { $0.usedPercent }
         case .remainingWeek: return ranked(.week) { $0.usedPercent }
         case .remainingMonth: return ranked(.month) { $0.usedPercent }
@@ -111,12 +146,10 @@ public enum RefreshPolicy {
 
     /// 下次自动检查的时间。返回空表示需要用户处理，不再自动重试。
     public static func nextCheck(for state: AccountState) -> Date? {
+        guard !state.isDormant else { return nil }
         switch state.status {
         case .signingIn, .refreshing, .signedOut, .identityMismatch: return nil
-        case let .failed(failure):
-            guard isTransient(failure) else { return nil }
-            let delay = min(interval * pow(2, Double(max(state.consecutiveFailures - 1, 0))), maximumBackoff)
-            return (state.lastAttempt ?? .distantPast) + delay
+        case let .failed(failure): return retry(failure, since: state.lastAttempt, failures: state.consecutiveFailures)
         case .idle, .ready:
             // 重启后以已存快照的时间为准，刚刷新过的账号不重复请求。
             guard let last = state.lastAttempt ?? state.snapshot?.sampledAt else { return .distantPast }
@@ -130,9 +163,22 @@ public enum RefreshPolicy {
         state.status == .failed(.rateLimited) ? nextCheck(for: state) : nil
     }
 
+    /// 尚未归入账号的本机登录。已归入的随账号一起检查。
+    static func nextCheck(for state: LocalClientState) -> Date? {
+        guard state.login != nil, state.account == nil, !state.isIgnored, !state.isReading else { return nil }
+        guard let failure = state.failure else { return .distantPast }
+        // 登录失效的客户端等它的登录材料变化后再读。
+        return failure == .signedOut ? nil : retry(failure, since: state.lastAttempt, failures: state.consecutiveFailures)
+    }
+
+    private static func retry(_ failure: AccountFailure, since last: Date?, failures: Int) -> Date? {
+        guard isTransient(failure) else { return nil }
+        return (last ?? .distantPast) + min(interval * pow(2, Double(max(failures - 1, 0))), maximumBackoff)
+    }
+
     private static func isTransient(_ failure: AccountFailure) -> Bool {
         switch failure {
-        case .network, .noResponse, .unreadable, .rateLimited: true
+        case .network, .noResponse, .unreadable, .rateLimited, .waitingForClient: true
         default: false
         }
     }

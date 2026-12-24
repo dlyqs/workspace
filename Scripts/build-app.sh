@@ -1,7 +1,7 @@
 #!/bin/bash
 # 生成可本地运行的 Workspace.app。只需命令行工具，不依赖 Xcode。
 # 用法：Scripts/build-app.sh [输出目录，默认 dist]。试用版放在 dist/preview，不影响正在运行的 dist/Workspace.app。
-# 固定签名身份可避免每次重编译后钥匙串重新询问：WORKSPACE_SIGN_IDENTITY="Apple Development: ..." Scripts/build-app.sh
+# 先运行一次 Scripts/setup-signing.sh，可避免每次重新构建后钥匙串重新询问。也可用 WORKSPACE_SIGN_IDENTITY 指定已有的证书。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source Scripts/swiftpm-env.sh
@@ -56,8 +56,17 @@ cat > "$app/Contents/Info.plist" <<'P'
 </dict></plist>
 P
 identity="${WORKSPACE_SIGN_IDENTITY:--}"
-codesign --force --options runtime --sign "$identity" --identifier app.workspace.SSHAskPass "$app/Contents/Helpers/SSHAskPass"
-codesign --force --options runtime --sign "$identity" "$app"
+signing="${WORKSPACE_SIGNING_DIR:-$HOME/Library/Application Support/Workspace Signing}"
+sign=(codesign --force --options runtime)
+if [ "$identity" = - ] && [ -f "$signing/identity" ]; then
+  identity=$(cat "$signing/identity")
+  security unlock-keychain -p "$(cat "$signing/password")" "$signing/signing.keychain-db"
+  trap 'security lock-keychain "$signing/signing.keychain-db"' EXIT
+  sign+=(--keychain "$signing/signing.keychain-db")
+fi
+[ "$identity" = - ] && echo "使用临时签名，下次构建后需重新授权。运行 Scripts/setup-signing.sh 可避免。"
+"${sign[@]}" --sign "$identity" --identifier app.workspace.SSHAskPass "$app/Contents/Helpers/SSHAskPass"
+"${sign[@]}" --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 plutil -lint -s "$app/Contents/Info.plist"
 echo "$app"

@@ -8,7 +8,8 @@ public final class AccountRowModel: Identifiable {
     public nonisolated let id: UUID
     public internal(set) var state: AccountState
     public internal(set) var history: [QuotaSample] = []
-    public internal(set) var isExpanded = false
+    /// 正在查看用量趋势。
+    public internal(set) var showsTrend = false
 
     init(_ state: AccountState) { id = state.id; self.state = state }
 }
@@ -18,6 +19,8 @@ public final class AccountsModel {
     public struct Section: Identifiable {
         public let service: AccountService
         public let rows: [AccountRowModel]
+        /// 已登录但读不出额度的本机客户端。
+        public let notices: [LocalClientState]
         public nonisolated var id: AccountService { service }
     }
 
@@ -26,6 +29,10 @@ public final class AccountsModel {
     public private(set) var isSigningIn = false
     public private(set) var message: String?
     public private(set) var historyUnavailable = false
+    /// 还没有任何结果可显示，此时不能说没有账号。
+    public private(set) var isDiscovering = true
+    /// 用户移除过的本机账号，可重新加入。
+    public private(set) var hasIgnored = false
     /// 等待确认解绑或清除历史的账号。
     public var removing: AccountState?
     public var clearing: AccountState?
@@ -38,6 +45,8 @@ public final class AccountsModel {
     @ObservationIgnored private let openURL: @Sendable (URL) async -> Void
     @ObservationIgnored private var rows: [UUID: AccountRowModel] = [:]
     @ObservationIgnored private var states: [AccountState] = []
+    @ObservationIgnored private var clients: [LocalClientState] = []
+    @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var login: Task<Void, Never>?
     @ObservationIgnored private var observation: Task<Void, Never>?
     @ObservationIgnored private var schedule: Task<Void, Never>?
@@ -48,8 +57,8 @@ public final class AccountsModel {
         self.openURL = openURL
         connectedServices = AccountService.allCases.filter(services.contains)
         observation = Task { [weak self] in
-            for await states in await store.updates() {
-                self?.apply(states)
+            for await update in await store.updates() {
+                self?.apply(update.accounts, clients: update.clients)
                 let unavailable = await store.historyUnavailable
                 if self?.historyUnavailable != unavailable { self?.historyUnavailable = unavailable }
             }
@@ -57,7 +66,6 @@ public final class AccountsModel {
     }
 
     public var isEmpty: Bool { sections.isEmpty }
-    public var blockedServices: [AccountService] { AccountService.allCases.filter { !connectedServices.contains($0) } }
 
     // MARK: 操作
 
@@ -76,6 +84,12 @@ public final class AccountsModel {
     public func refresh(_ id: UUID) { Task { await store.refresh(id); reschedule() } }
     public func refreshAll() { Task { await store.refreshAll(); reschedule() } }
     public func dismissMessage() { message = nil }
+    /// 用户同意后读取桌面应用的登录，此时系统会弹出钥匙串授权。
+    public func allow(_ client: LocalClient) { Task { await store.sync(client.service, consenting: client); reschedule() } }
+
+    public func restoreIgnored() {
+        Task { do { try await store.restoreIgnored() } catch { message = "无法更新账号列表，请检查磁盘空间后重试" } }
+    }
 
     public func remove(_ id: UUID) {
         Task { do { try await store.remove(id) } catch { message = "无法更新账号列表，请检查磁盘空间后重试" } }
@@ -101,9 +115,9 @@ public final class AccountsModel {
         }
     }
 
-    public func toggle(_ row: AccountRowModel) {
-        row.isExpanded.toggle()
-        if row.isExpanded { loadHistory(row) }
+    public func setTrend(_ shown: Bool, for row: AccountRowModel) {
+        row.showsTrend = shown
+        if shown { loadHistory(row) }
     }
 
     public func setOrder(_ order: AccountOrder) {
@@ -111,13 +125,33 @@ public final class AccountsModel {
         arrange()
     }
 
+    // MARK: 本机登录
+
+    /// 持续留意本机客户端的登录变化，换号后自动加入新账号。只比较几个本地文件，没有变化就不读取额度。
+    public func watchLocalLogins() {
+        guard !store.sources.isEmpty else { return }
+        watch?.cancel()
+        let isVisible = !visiblePanels.isEmpty
+        watch = Task { [weak self, store] in
+            // 启动时先让窗口就绪。
+            if !isVisible { try? await Task.sleep(for: .seconds(3)) }
+            while !Task.isCancelled {
+                await store.syncChanged()
+                guard self != nil else { return }
+                let interval: Duration = isVisible ? .seconds(5) : .seconds(60)
+                do { try await Task.sleep(for: interval, tolerance: interval / 5) } catch { return }
+            }
+        }
+    }
+
     // MARK: 自动刷新
 
-    /// 只在至少一个账号面板可见时运行，隐藏后没有任何计时任务。
+    /// 定时刷新只在至少一个账号面板可见时运行。
     public func setVisible(_ visible: Bool, panel: AnyObject) {
         let wasVisible = !visiblePanels.isEmpty
         if visible { visiblePanels.insert(ObjectIdentifier(panel)) } else { visiblePanels.remove(ObjectIdentifier(panel)) }
         if visiblePanels.isEmpty != wasVisible { return }
+        if watch != nil { watchLocalLogins() }
         reschedule()
     }
 
@@ -141,8 +175,12 @@ public final class AccountsModel {
 
     // MARK: 内部
 
-    func apply(_ states: [AccountState]) {
+    func apply(_ states: [AccountState], clients: [LocalClientState] = []) {
         self.states = states
+        self.clients = clients
+        let discovering = states.isEmpty && clients.contains(where: \.isReading), ignored = clients.contains(where: \.isIgnored)
+        if isDiscovering != discovering { isDiscovering = discovering }
+        if hasIgnored != ignored { hasIgnored = ignored }
         let ids = Set(states.map(\.id))
         rows = rows.filter { ids.contains($0.key) }
         for state in states {
@@ -150,20 +188,29 @@ public final class AccountsModel {
             guard row.state != state else { continue }
             let hasNewData = row.state.snapshot != state.snapshot
             row.state = state
-            if hasNewData, row.isExpanded { loadHistory(row) }
+            if hasNewData, row.showsTrend { loadHistory(row) }
         }
         // 刷新期间不重排，避免行在用户点击时移动。
-        if !states.contains(where: { $0.status == .refreshing }) || ids != Set(sections.flatMap { $0.rows.map(\.id) }) { arrange() }
+        if !states.contains(where: { $0.status == .refreshing }) || ids != Set(sections.flatMap { $0.rows.map(\.id) })
+            || notices != sections.flatMap(\.notices) { arrange() }
+    }
+
+    /// 授权提示显示期间保留该条目，避免界面跳动。
+    private var notices: [LocalClientState] {
+        AccountService.allCases.flatMap { service in clients.filter { $0.client.service == service && $0.needsAttention } }
     }
 
     private func arrange() {
         let now = Date()
         let arranged = AccountService.allCases.compactMap { service -> Section? in
             let accounts = order.sorted(states.filter { $0.record.service == service }, now: now)
-            return accounts.isEmpty ? nil : Section(service: service, rows: accounts.compactMap { rows[$0.id] })
+            let notices = notices.filter { $0.client.service == service }
+            return accounts.isEmpty && notices.isEmpty ? nil
+                : Section(service: service, rows: accounts.compactMap { rows[$0.id] }, notices: notices)
         }
         // 顺序未变时不赋值，否则整个列表都会重新计算。
-        guard arranged.map({ $0.rows.map(\.id) }) != sections.map({ $0.rows.map(\.id) }) else { return }
+        guard arranged.map({ $0.rows.map(\.id) }) != sections.map({ $0.rows.map(\.id) })
+            || arranged.map(\.notices) != sections.map(\.notices) else { return }
         sections = arranged
     }
 

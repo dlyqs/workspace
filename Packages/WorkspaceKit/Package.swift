@@ -20,6 +20,7 @@ let package = Package(
         .target(name: "ProviderOpenAI", dependencies: ["WorkspaceCore"]),
         .target(name: "ProviderClaude", dependencies: ["WorkspaceCore"]),
         .target(name: "ProviderCursor", dependencies: ["WorkspaceCore"]),
+        .target(name: "ProviderAntigravity", dependencies: ["WorkspaceCore"]),
         .target(name: "GitKit", dependencies: ["WorkspaceCore"]),
         .target(name: "ReaderKit", dependencies: [
             .product(name: "cmark-gfm", package: "swift-cmark"), .product(name: "cmark-gfm-extensions", package: "swift-cmark"),
@@ -33,7 +34,8 @@ let package = Package(
         .target(name: "WorkbenchKit", dependencies: ["WorkspaceCore", "TerminalKit", "SSHKit"]),
         .executableTarget(name: "SSHAskPass", dependencies: ["SSHKit"]),
         .executableTarget(name: "WorkspaceApp", dependencies: [
-            "WorkspaceCore", "AccountsKit", "ProviderOpenAI", "ProviderClaude", "ProviderCursor", "TerminalKit", "SSHKit", "WorkbenchKit",
+            "WorkspaceCore", "AccountsKit", "ProviderOpenAI", "ProviderClaude", "ProviderCursor", "ProviderAntigravity",
+            "TerminalKit", "SSHKit", "WorkbenchKit",
             "GitKit", "ProjectKit", "ReaderKit",
         ]),
         .executableTarget(name: "WorkspaceBench", dependencies: [
@@ -43,6 +45,7 @@ let package = Package(
         .testTarget(name: "OpenAITests", dependencies: ["ProviderOpenAI", "AccountsKit"]),
         .testTarget(name: "ClaudeTests", dependencies: ["ProviderClaude"]),
         .testTarget(name: "CursorTests", dependencies: ["ProviderCursor"]),
+        .testTarget(name: "AntigravityTests", dependencies: ["ProviderAntigravity"]),
         .testTarget(name: "AccountsTests", dependencies: ["AccountsKit"]),
         .testTarget(name: "GitTests", dependencies: ["GitKit"]),
         .testTarget(name: "ReaderTests", dependencies: ["ReaderKit"]),

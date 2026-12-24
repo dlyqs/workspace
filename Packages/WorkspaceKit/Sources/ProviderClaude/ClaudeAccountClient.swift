@@ -9,11 +9,15 @@ public struct ClaudeAccountClient: AccountProvider {
     public let service = AccountService.claude
     public let directoryName = "claude"
     private let launch: Launcher
+    /// 运行命令的空目录。为空时使用账号目录旁的 `work`。
+    private let workDirectory: URL?
     private let loginTimeout: Duration
     private let requestTimeout: Duration
 
-    public init(launch: @escaping Launcher, loginTimeout: Duration = .seconds(600), requestTimeout: Duration = .seconds(30)) {
+    public init(launch: @escaping Launcher, workDirectory: URL? = nil, loginTimeout: Duration = .seconds(600),
+                requestTimeout: Duration = .seconds(30)) {
         self.launch = launch
+        self.workDirectory = workDirectory
         self.loginTimeout = loginTimeout
         self.requestTimeout = requestTimeout
     }
@@ -29,9 +33,11 @@ public struct ClaudeAccountClient: AccountProvider {
     }
 
     /// 明确列出传入的变量。继承 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN 会读到别的账号。
-    static func environment(home: URL, searchPath: String) -> [String: String] {
+    /// `home` 为空时使用默认登录。此时不能传 CLAUDE_CONFIG_DIR，即使值相同也会指向另一个钥匙串条目。
+    static func environment(home: URL?, searchPath: String) -> [String: String] {
         let current = ProcessInfo.processInfo.environment
-        var result = ["CLAUDE_CONFIG_DIR": home.path, "PATH": searchPath, "HOME": NSHomeDirectory(), "DISABLE_AUTOUPDATER": "1"]
+        var result = ["PATH": searchPath, "HOME": NSHomeDirectory(), "DISABLE_AUTOUPDATER": "1"]
+        result["CLAUDE_CONFIG_DIR"] = home?.path
         for key in ["USER", "LOGNAME", "TMPDIR", "LANG", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
                     "https_proxy", "http_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
             result[key] = current[key]
@@ -51,7 +57,15 @@ public struct ClaudeAccountClient: AccountProvider {
     }
 
     public func refresh(home: URL) async throws -> AccountReading {
-        let status = try await status(home: home)
+        try await read(try await status(home: home), home: home)
+    }
+
+    /// 读取用户自己的 Claude Code 登录。凭据由该客户端自行保存和续期，本应用不接触。
+    func readExisting(home: URL) async throws -> AccountReading {
+        try await read(try await status(home: home, isOwned: false), home: home)
+    }
+
+    private func read(_ status: ClaudeWire.AuthStatus, home: URL) async throws -> AccountReading {
         guard status.loggedIn else { throw AccountFailure.signedOut }
         guard status.authMethod == "claude.ai" else { throw AccountFailure.unsupportedAccount }
         guard let email = status.email?.lowercased(), !email.isEmpty else { throw AccountFailure.unreadable }
@@ -59,9 +73,12 @@ public struct ClaudeAccountClient: AccountProvider {
         guard usage.rateLimitsAvailable else { throw AccountFailure.unsupportedAccount }
         // 套餐适用额度但本次没有取到，不能当作用量为 0。
         guard let limits = usage.rateLimits else { throw AccountFailure.network }
-        let snapshot = limits.snapshot(plan: usage.subscriptionType ?? status.subscriptionType, sampledAt: Date())
+        var snapshot = limits.snapshot(plan: usage.subscriptionType ?? status.subscriptionType, sampledAt: Date())
         guard !snapshot.windows.isEmpty else { throw AccountFailure.unreadable }
-        return AccountReading(userID: email, workspaceID: status.orgId, email: status.email, snapshot: snapshot)
+        // 官方命令只在交互界面中查询可用重置，`get_usage` 里始终为空，不能当作没有。
+        snapshot.resetCreditsUnavailable = "claude_code"
+        return AccountReading(userID: email, workspaceID: status.orgId, email: status.email,
+                              workspaceName: ClaudeIdentity.teamName(status.orgName, plan: snapshot.plan), snapshot: snapshot)
     }
 
     public func signOut(home: URL) async throws {
@@ -77,7 +94,7 @@ public struct ClaudeAccountClient: AccountProvider {
 
     // MARK: 查询
 
-    private func status(home: URL) async throws -> ClaudeWire.AuthStatus {
+    private func status(home: URL, isOwned: Bool = true) async throws -> ClaudeWire.AuthStatus {
         // 未登录时退出码为 1，但输出仍然完整。
         let output = try await run(["auth", "status", "--json"], home: home, timeout: requestTimeout).output
         guard let status = try? JSONDecoder().decode(ClaudeWire.AuthStatus.self, from: output) else {
@@ -86,7 +103,7 @@ public struct ClaudeAccountClient: AccountProvider {
         guard let directory = status.configDirectory else { throw AccountFailure.clientOutdated }
         guard Self.canonical(directory) == Self.canonical(home.path) else { throw AccountFailure.isolationViolated }
         // 钥匙串不可用时官方客户端会改写明文文件。
-        guard !FileManager.default.fileExists(atPath: home.appendingPathComponent(".credentials.json").path) else {
+        guard !isOwned || !FileManager.default.fileExists(atPath: home.appendingPathComponent(".credentials.json").path) else {
             throw AccountFailure.plaintextCredential
         }
         return status
@@ -96,7 +113,7 @@ public struct ClaudeAccountClient: AccountProvider {
         let process = try launch([
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--strict-mcp-config", "--no-session-persistence", "--settings", #"{"disableAllHooks":true}"#,
-        ], home, try Self.workDirectory(home))
+        ], home, try prepareWorkDirectory(home))
         return try await process.withDeadline(requestTimeout) {
             try process.write(Data(#"{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}"#.utf8) + [0x0A])
             for await line in process.lines {
@@ -132,13 +149,17 @@ public struct ClaudeAccountClient: AccountProvider {
 
     private func run(_ arguments: [String], home: URL, timeout: Duration, keepsInputOpen: Bool = false) async throws
         -> (status: Int32, output: Data) {
-        let process = try launch(arguments, home, try Self.workDirectory(home))
+        let process = try launch(arguments, home, try prepareWorkDirectory(home))
         if !keepsInputOpen { process.closeInput() }
         return try await process.collect(within: timeout)
     }
 
     /// 在账号目录下的专用空目录运行，避免读到任何项目配置。
-    private static func workDirectory(_ home: URL) throws -> URL {
+    private func prepareWorkDirectory(_ home: URL) throws -> URL {
+        if let workDirectory {
+            try AppPaths.createPrivateDirectory(workDirectory)
+            return workDirectory
+        }
         try AppPaths.createPrivateDirectory(home)
         let directory = home.deletingLastPathComponent().appendingPathComponent("work", isDirectory: true)
         try AppPaths.createPrivateDirectory(directory)

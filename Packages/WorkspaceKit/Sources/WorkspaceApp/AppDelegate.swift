@@ -1,6 +1,7 @@
 import AccountsKit
 import AppKit
 import ProjectKit
+import ProviderAntigravity
 import ProviderClaude
 import ProviderCursor
 import ProviderOpenAI
@@ -34,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let documents = pendingDocuments ?? []
         pendingDocuments = nil
         documents.forEach(projects.openDocument)
+        accounts.watchLocalLogins()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -67,8 +69,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let providers: [any AccountProvider] = [
             CodexAccountClient.system(), ClaudeAccountClient.system(), CursorAccountClient.system(runtime: paths.grokRuntimeDirectory),
         ]
-        // 官方登录在用户的默认浏览器中完成。
-        return AccountsModel(store: AccountStore(paths: paths, providers: providers), services: providers.map(\.service)) { url in
+        // Claude Code 能直接读取，排在需要授权的 Claude 应用之前。两处是同一账号时就不必授权。
+        let sources: [any LocalAccountSource] = [
+            CodexLocalSource.system(), ClaudeCodeSource.system(workDirectory: paths.localProbeDirectory),
+            ClaudeAppSource.system(), CursorAppSource.system(), AntigravitySource.system(workDirectory: paths.localProbeDirectory),
+        ]
+        // 单独登录在用户的默认浏览器中完成。
+        return AccountsModel(store: AccountStore(paths: paths, providers: providers, sources: sources), services: providers.map(\.service)) { url in
             await MainActor.run { _ = NSWorkspace.shared.open(url) }
         }
     }

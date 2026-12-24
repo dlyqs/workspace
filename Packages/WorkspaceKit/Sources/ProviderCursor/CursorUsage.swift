@@ -86,9 +86,9 @@ extension CursorWire.Usage {
         return SpendingLimit(used: value.usedCents.map(dollars), limit: limit, usedPercent: percent, resetsAt: nil)
     }
 
-    private static func dollars(_ cents: Double) -> String { String(format: "USD %.2f", cents / 100) }
+    static func dollars(_ cents: Double) -> String { String(format: "USD %.2f", cents / 100) }
 
-    private static func date(_ text: String) -> Date? {
+    static func date(_ text: String) -> Date? {
         let whole = text.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
         return try? Date(whole, strategy: .iso8601)
     }

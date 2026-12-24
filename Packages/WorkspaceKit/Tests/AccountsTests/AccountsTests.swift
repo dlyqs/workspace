@@ -306,10 +306,15 @@ private func withPaths<Result>(isolation: isolated (any Actor)? = #isolation, _ 
         AccountsModel(store: AccountStore(paths: paths, providers: [provider], now: { clock.now }), services: [.openAI, .claude]) { _ in }
     }
 
+    /// 等存储发来的初始空列表先到达，再注入样例。
+    private func loaded(_ model: AccountsModel) async throws {
+        while model.isDiscovering { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
     @Test func refreshingOneAccountLeavesOtherRowsUntouched() async throws {
         try await withPaths { paths in
             let clock = Clock(), model = makeModel(paths, FakeProvider(.openAI, clock: clock), clock)
-            try await Task.sleep(for: .milliseconds(100))
+            try await loaded(model)
             var a = state(snapshot(used: 10)), b = state(snapshot(used: 20))
             model.apply([a, b])
             let rows = model.sections[0].rows
@@ -355,28 +360,42 @@ private func withPaths<Result>(isolation: isolated (any Actor)? = #isolation, _ 
     func overviewLaysOut(width: Int, appearance: NSAppearance.Name) async throws {
         try await withPaths { paths in
             let clock = Clock(), model = makeModel(paths, FakeProvider(.openAI, clock: clock), clock), now = Date()
-            // 等存储发来的初始空列表先到达，再注入样例。
-            try await Task.sleep(for: .milliseconds(100))
-            func account(_ service: AccountService, _ alias: String?, _ snapshot: QuotaSnapshot?, _ status: AccountStatus) -> AccountState {
+            try await loaded(model)
+            func account(_ service: AccountService, _ alias: String?, _ snapshot: QuotaSnapshot?, _ status: AccountStatus,
+                         _ clients: [LocalClient] = [], ownsLogin: Bool = true) -> AccountState {
                 AccountState(record: AccountRecord(service: service, identity: AccountIdentity(
-                    service: service, userID: alias ?? "x", workspaceID: nil, email: "someone@example.com", salt: "s"), alias: alias),
-                    status: status, snapshot: snapshot, lastAttempt: now)
+                    service: service, userID: alias ?? "x", workspaceID: nil, email: "someone@example.com",
+                    workspaceName: alias == "备用" ? "示例团队" : nil, salt: "s"), alias: alias, ownsLogin: ownsLogin),
+                    status: status, snapshot: snapshot, lastAttempt: now, clients: clients)
             }
-            var weekly = snapshot(used: 0, week: 100, at: now)
-            weekly.windows.removeFirst()
-            var rich = snapshot(used: 35, at: now)
+            var weekly = snapshot(used: 0, week: 96, at: now)
+            weekly.plan = "prolite"
+            weekly.windows = [weekly.windows[1]]
+            weekly.resetCredits = ResetCredits(availableCount: 1, expirations: [now + 1.6 * 86400])
+            var rich = snapshot(used: 35, at: now, reset: 4800)
             rich.credits = CreditBalance(balance: "12.50", unlimited: false)
-            rich.resetCredits = ResetCredits(availableCount: 1, expirations: [now + 86400])
+            rich.resetCredits = ResetCredits(availableCount: 2, expirations: [now + 86400, now + 9 * 86400])
+            var max = snapshot(used: 82, week: 41, at: now)
+            max.plan = "max 5x"
+            max.windows[2] = QuotaWindow(poolID: "model:opus", poolName: "Opus", period: .week, usedPercent: 63, resetsAt: now + 5 * 86400)
+            max.resetCreditsUnavailable = "claude_code"
+            max.spending = SpendingLimit(used: "USD 12.34", limit: "USD 50.00", usedPercent: 25, resetsAt: nil)
+            var spent = snapshot(used: 100, week: 100, at: now)
+            spent.windows.removeLast()
+            let gemini = QuotaSnapshot(plan: nil, windows: [("gemini", "Gemini 模型", 38.0, 61.0), ("3p", "Claude 模型", 0, 0)].flatMap { pool, name, short, week in
+                [QuotaWindow(poolID: pool, poolName: name, period: .fiveHours, usedPercent: short, resetsAt: short > 0 ? now + 7300 : nil),
+                 QuotaWindow(poolID: pool, poolName: name, period: .week, usedPercent: week, resetsAt: week > 0 ? now + 3 * 86400 : nil)]
+            }, sharedPoolID: "gemini", sampledAt: now)
+            var waiting = LocalClientState(client: .claudeApp, login: LocalLogin(identity: "a", revision: ""), failure: .consentRequired)
+            waiting.isReading = false
             model.apply([
-                account(.openAI, "工作", rich, .ready), account(.openAI, nil, weekly, .ready),
+                account(.openAI, "工作", rich, .ready), account(.openAI, nil, weekly, .ready, [.chatGPT], ownsLogin: false),
                 account(.openAI, "备用", snapshot(used: 60, at: now - 7200), .failed(.network)),
-                account(.claude, nil, snapshot(used: 96, at: now), .refreshing), account(.claude, "旧账号", nil, .signedOut),
-            ])
-            let row = model.sections[0].rows[0]
-            row.isExpanded = true
-            row.history = [10, 20, 35].enumerated().map { index, used in
-                QuotaSample(windowID: "main/300", sampledAt: now - Double(3 - index) * 3600, usedPercent: used, resetsAt: nil) }
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 620), styleMask: [.borderless], backing: .buffered, defer: true)
+                account(.openAI, "上一个账号", spent, .idle, ownsLogin: false),
+                account(.claude, nil, max, .refreshing, [.claudeCode], ownsLogin: false), account(.claude, "旧账号", nil, .signedOut),
+                account(.gemini, nil, gemini, .ready, [.antigravity], ownsLogin: false),
+            ], clients: [waiting])
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: width > 600 ? 1160 : 2100), styleMask: [.borderless], backing: .buffered, defer: true)
             window.appearance = NSAppearance(named: appearance)
             window.isReleasedWhenClosed = false
             let view = NSHostingView(rootView: AccountsView(model: model).background(Color(nsColor: .windowBackgroundColor)))
@@ -386,7 +405,7 @@ private func withPaths<Result>(isolation: isolated (any Actor)? = #isolation, _ 
             view.layoutSubtreeIfNeeded()
             let image = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
             view.cacheDisplay(in: view.bounds, to: image)
-            #expect(Int(view.bounds.width) == width && model.sections.count == 2)
+            #expect(Int(view.bounds.width) == width && model.sections.count == 3)
             if let directory = ProcessInfo.processInfo.environment["WORKSPACE_RENDER_DIR"] {
                 try image.representation(using: .png, properties: [:])?.write(
                     to: URL(fileURLWithPath: directory).appendingPathComponent("accounts-\(width)-\(appearance == .aqua ? "light" : "dark").png"))

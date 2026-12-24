@@ -10,6 +10,7 @@ enum CodexWire {
         var type: String
         var email: String?
         var planType: String?
+        var workspaceName: String?
     }
 
     struct AccountResponse: Decodable {
@@ -100,8 +101,12 @@ extension CodexWire.RateLimits {
             windows: windows,
             sharedPoolID: shared,
             usageAllowed: ordinaryUsageAllowed,
-            credits: credits.flatMap { $0.hasCredits || $0.unlimited || $0.balance != nil
-                ? CreditBalance(balance: $0.balance, unlimited: $0.unlimited) : nil },
+            // 没有点数时服务仍会返回 `0E-10` 这样的零值，不必显示。
+            credits: credits.flatMap { credits in
+                let isEmpty = credits.balance.flatMap { Decimal(string: $0, locale: Locale(identifier: "en_US_POSIX")) } ?? 0 == 0
+                return credits.unlimited || credits.hasCredits || !isEmpty
+                    ? CreditBalance(balance: credits.balance, unlimited: credits.unlimited) : nil
+            },
             resetCredits: rateLimitResetCredits.map { summary in
                 ResetCredits(
                     availableCount: summary.availableCount,

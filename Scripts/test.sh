@@ -5,7 +5,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 source Scripts/swiftpm-env.sh
 package=Packages/WorkspaceKit
-groups=("$@"); [ $# -eq 0 ] && groups=(CoreTests AccountsTests OpenAITests ClaudeTests CursorTests GitTests ReaderTests ProjectTests TerminalTests SSHTests)
+groups=("$@"); [ $# -eq 0 ] && groups=(CoreTests AccountsTests OpenAITests ClaudeTests CursorTests AntigravityTests GitTests ReaderTests ProjectTests TerminalTests SSHTests)
 
 # 只有命令行工具时，SwiftPM 偶尔漏传 Swift Testing 的宏插件目录。
 flags=()

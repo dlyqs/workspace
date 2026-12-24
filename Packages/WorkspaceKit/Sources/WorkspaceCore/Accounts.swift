@@ -8,7 +8,8 @@ public enum AccountService: String, Codable, Sendable, CaseIterable {
         switch self {
         case .openAI: "ChatGPT"
         case .claude: "Claude"
-        case .gemini: "Gemini"
+        // 个人的 Gemini 额度来自 Antigravity，其中也含第三方模型。原始值沿用旧名，已写入索引。
+        case .gemini: "Antigravity"
         case .cursor: "Cursor"
         }
     }
@@ -18,8 +19,11 @@ public enum AccountService: String, Codable, Sendable, CaseIterable {
 public struct AccountIdentity: Codable, Equatable, Sendable {
     public var digest: String
     public var maskedEmail: String?
+    /// 团队或企业名称，用于区分同一邮箱下的多个组织。个人账号为空。
+    public var workspaceName: String?
 
-    public init(service: AccountService, userID: String, workspaceID: String?, email: String?, salt: String) {
+    public init(service: AccountService, userID: String, workspaceID: String?, email: String?, workspaceName: String? = nil, salt: String) {
+        self.workspaceName = workspaceName
         let material = [salt, service.rawValue, userID, workspaceID ?? ""].joined(separator: "\u{1f}")
         digest = SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
         maskedEmail = email.map(Self.mask)
@@ -38,14 +42,28 @@ public struct AccountRecord: Codable, Equatable, Identifiable, Sendable {
     /// 用户起的别名，只用于显示。
     public var alias: String?
     public let createdAt: Date
+    /// 在本应用中单独登录过，有自己的独立目录。为 false 时只能在本机客户端登录该账号期间刷新。
+    public var ownsLogin: Bool
 
     public init(id: UUID = UUID(), service: AccountService, identity: AccountIdentity? = nil, alias: String? = nil,
-                createdAt: Date = Date()) {
+                createdAt: Date = Date(), ownsLogin: Bool = true) {
         self.id = id
         self.service = service
         self.identity = identity
         self.alias = alias
         self.createdAt = createdAt
+        self.ownsLogin = ownsLogin
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        service = try container.decode(AccountService.self, forKey: .service)
+        identity = try container.decodeIfPresent(AccountIdentity.self, forKey: .identity)
+        alias = try container.decodeIfPresent(String.self, forKey: .alias)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        // 旧索引中的账号都是单独登录的。
+        ownsLogin = try container.decodeIfPresent(Bool.self, forKey: .ownsLogin) ?? true
     }
 }
 
@@ -127,6 +145,8 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     public var usageAllowed: Bool?
     public var credits: CreditBalance?
     public var resetCredits: ResetCredits?
+    /// 服务支持可用重置，但这次没有给出。保留服务返回的原因，由界面解释。
+    public var resetCreditsUnavailable: String?
     public var spending: SpendingLimit?
     public var sampledAt: Date
 

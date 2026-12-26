@@ -5,8 +5,13 @@ import Observation
 /// 提交面板的勾选与消息。
 @MainActor @Observable
 public final class CommitModel {
-    var message = ""
-    private(set) var selection: Set<GitFileChange.ID> = []
+    var message = "" {
+        didSet { if message != oldValue { revision &+= 1 } }
+    }
+    private(set) var revision = 0
+    private(set) var selection: Set<GitFileChange.ID> = [] {
+        didSet { if selection != oldValue { revision &+= 1 } }
+    }
     private(set) var partiallyStaged: Set<String> = []
     @ObservationIgnored private var known: Set<GitFileChange.ID> = []
 
@@ -35,6 +40,10 @@ public final class CommitModel {
     }
 
     func selected(in status: GitStatus) -> [GitFileChange] { status.changes.filter { selection.contains($0.id) } }
+
+    var combinedPaths: [String] {
+        partiallyStaged.filter { selection.contains(.init(area: .unstaged, path: $0)) }.sorted()
+    }
 
     /// 仅提交已暂存部分的文件，需要明确告知用户。
     var partialPaths: [String] {

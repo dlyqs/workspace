@@ -1,6 +1,6 @@
 # Workspace 界面与交互升级计划
 
-2026-12-26 · 提案，待评审 · [先试哪一版](#phase-1) · [阶段主表](#阶段主表) · [如何和 WebStorm 比](#phase-8) · [项目架构](./overview.md)
+2026-12-27 · [候选版](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p7/Workspace.app) · [三分钟试用与样本](./ui-review/phase8.md) · [阶段主表](#阶段主表) · [如何和 WebStorm 比](./ui-review/phase8.md#三方对照) · [项目架构](./overview.md)
 
 **打开就能看出在哪里，切过去就能操作，回来还能接着做。** 先用一段日常工作判断方向。你在 Harbor 的终端跑测试，余光看到 Atlas 有 3 个文件变了。点一次数字，直接看到上次审到的差异。按向下键看下一个文件，点行号看源码，退回原行，再一次切回 Harbor。测试还在跑，没敲完的命令还在，键盘已经回到那个终端。
 
@@ -59,22 +59,38 @@
 交付目录 `/Users/roderick/gitlocal/dlyqs/workspace`。本计划独立于[上轮计划](./ux-plan.md)，不继承它的执行授权、交接或验收结果。旧计划 Phase 8 仍待用户确认。阶段状态只写在本表，取值 `pending`、`in_progress`、`completed`、`blocked`。取消硬前置须在该行记录等效证据。
 
 ```text
-execution mode: manual
+execution mode: auto
 automatic start phase: none
 automatic stop phase: none
-conversation relay: off
+conversation relay: on
+scheduling: efficient
+batch policy: adaptive
+phases per conversation: 3
+relay authorization: "[ui-plan.md](docs/ui-plan.md) 请高效执行模式完成"
+workspace policy: shared_saved_project
+workspace authorization: 高效执行默认使用当前目录与分支，仅串行
+workspace path: /Users/roderick/gitlocal/dlyqs/workspace
+branch: main
+plan path: /Users/roderick/gitlocal/dlyqs/workspace/docs/ui-plan.md
+skill path: /Users/roderick/gitlocal/dlyqs/dev-workflow-skill/SKILL.md
+efficient reference: /Users/roderick/gitlocal/dlyqs/dev-workflow-skill/references/efficient-execution.md
+relay reference: /Users/roderick/gitlocal/dlyqs/dev-workflow-skill/references/conversation-relay.md
+relay adapter: codex_conversations
+handoff path: /Users/roderick/gitlocal/dlyqs/workspace/docs/ui-plan-relay.md
 ```
 
 | ID | 主题 | 目标 | 硬前置 | 状态 | 实际产出 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Phase 1](#phase-1) | 首屏与核心路径 | 从已开项目一击读差异，切回原终端 | 无 | pending | — | 首个可直接打开的 .app |
-| [Phase 2](#phase-2) | 窗口内切换 | 多标签、多面板与跨窗准确定位 | 1 的导航与焦点接口 | pending | — | 先核对鼠标路径 |
-| [Phase 3](#phase-3) | Git 审阅 | 连续审阅、定位源码、日志比较 | 1 的审阅容器与目标标识 | pending | — | 第二个试用版 |
-| [Phase 4](#phase-4) | Git 操作 | 提交范围、分支、同步与冲突恢复 | 3 的版本选择和差异显示 | pending | — | 仅隔离仓库验证写操作 |
-| [Phase 5](#phase-5) | 搜索与阅读 | 搜到、预览、打开、返回 | 2 的目的地与取消规则 | pending | — | 延用现有索引 |
-| [Phase 6](#phase-6) | 终端与其他界面 | 终端、SSH、账号、设置和提示一致 | 1 的窗口与控件样式 | pending | — | 不改变连接与登录权限 |
-| [Phase 7](#phase-7) | 整体验证 | 动效、性能、无障碍、兼容与签名交付 | 1–6 的完整工作流 | pending | — | 区分工程和真机证据 |
-| [Phase 8](#phase-8) | 用户实测 | 与现版和 WebStorm 同任务对比 | 7 的已核验候选包 | pending | — | 用户明确给出验收结论 |
+| [Phase 1](#phase-1) | 首屏与核心路径 | 从已开项目一击读差异，切回原终端 | 无 | completed | [首包](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p1/Workspace.app) · [试用与证据](./ui-review/phase1.md) | 复测后延迟创建标题。三类新面板选中 P95 均低于 7 ms |
+| [Phase 2](#phase-2) | 窗口内切换 | 多标签、多面板与跨窗准确定位 | 1 的导航与焦点接口 | completed | [切换实图](./ui-review/phase2/switcher.png) · [验证记录](./ui-review/phase2.md) | 已随 Phase 3 打包，实际点击和拖动待真机 |
+| [Phase 3](#phase-3) | Git 审阅 | 连续审阅、定位源码、日志比较 | 1 的审阅容器与目标标识 | completed | [第二个试用包](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p3/Workspace.app) · [试用与证据](./ui-review/phase3.md) | 状态与引用并行，合并相邻高亮。首次进 Git 含读取与绘制 P95 119.15 / 126.47 ms |
+| [Phase 4](#phase-4) | Git 操作 | 提交范围、分支、同步与冲突恢复 | 3 的版本选择和差异显示 | completed | [提交确认、冲突图和实测](./ui-review/phase4.md) | 只在隔离仓库验证写操作，已随候选交付 |
+| [Phase 5](#phase-5) | 搜索与阅读 | 搜到、预览、打开、返回 | 2 的目的地与取消规则 | completed | [离屏对照和复测](./ui-review/phase5.md) · [计时表](./ui-review/phase5/timing.md) | 修正表格分批和关闭时的正文释放。详见[候选复测](#候选复测) |
+| [Phase 6](#phase-6) | 终端与其他界面 | 终端、SSH、账号、设置和提示一致 | 1 的窗口与控件样式 | completed | [终端、服务器与账号实测](./ui-review/phase6.md) | 已随候选交付，真实输入与可见对比度待真机 |
+| [Phase 7](#phase-7) | 整体验证 | 动效、性能、无障碍、兼容与签名交付 | 1–6 的完整工作流 | completed | [候选版](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p7/Workspace.app) · [试用与证据](./ui-review/phase7.md) · [基准](./ui-review/phase7/timing.md) | 工程验证及本机临时签名通过。保留两个独立试用包，待真机验收 |
+| [Phase 8](#phase-8) | 用户实测 | 与现版和 WebStorm 同任务对比 | 7 的已核验候选包 | blocked | [试用与样本](./ui-review/phase8.md) · [记录表](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p8/run01/record.md) · [核对结果](./ui-review/phase8/verify.md) | 待三方实测、真机与日用反馈、评分和明确验收。见[恢复条件](#用户实测进度) |
+
+本轮授权覆盖 Phase 1–8，顺序与硬前置已核对。首批 UI-B1 固定为 Phase 1，因涉及启动、导航、Git、焦点集成，按首个独立包划界。验收保留 Phase 8 人工关口。归属见[接力记录](./ui-plan-relay.md)。
 
 ## 执行排期
 
@@ -109,6 +125,16 @@ conversation relay: off
 
 **过关**　空启动直接打字，已保存布局无需重新配置，在 1280、1100、640 pt 都能找到项目和 Git。展开的宽窗点一次变更数进入匹配差异，一次回到原面板。连切 100 次无错误目标、重复 PTY、进程重启或草稿丢失。离屏对照必须能指出首屏、恢复窗口和差异区各自的变化。跑 `CoreTests ProjectTests TerminalTests GitTests`、布局互读、[切换预算](#工程预算)。交付独立签名包和三步试用说明。此时切换浮层、字内差异和新提交检查界面仍待后续实现。
 
+### 首包交付记录
+
+2026-12-26　[Workspace 0.1.0 (1)](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p1/Workspace.app) · [三步试用与退回](./ui-review/phase1.md#三步试用) · [同尺寸实图](./ui-review/phase1.md#同尺寸对照) · [计时明细](./ui-review/phase1/switching.md) · [签名与源码差异](./ui-review/phase1.md#首包记录)
+
+- AppDelegate、StartView 和 WorkbenchController 复用启动终端。WindowBar、WindowSidebar 和 WorkbenchSurface 衔接原生工具栏、响应式侧栏与横排偏好。PanelNavigation 与 ProjectWindowModel 按已打开面板的可用状态进入差异，收起提交表单，方向键审阅，⌥⌘P 返回。
+- 四组测试及两套布局互读通过。100 次完整往返保留进程、半行输入、草稿、勾选和焦点。两轮项目切换 P95 最高 6.23 ms，标准跨标签含绘制 16.61 ms，1440 pt 含标题栏 19.42 ms。第二轮跨项目纯排版比旧版多 0.41 ms，绘制中位数略增，整体验证时复查。
+- 离屏和临时签名已核验。真实钥匙串用例未执行，搜索基准后置。尚未验证真机动效、输入法和触控板。Phase 2 先覆盖列表、取消与跨窗目标，再进入 Git 审阅。试用反馈随到随修，Phase 8 仍需用户明确验收。
+
+2026-12-27　[整组复测](./ui-review/phase7.md)后，首个单面板复用窗口标题，首次分屏等需要局部标题时再创建。两个项目首次往返后才保留第二个可重用标题。终端、文件、Git 选中 P95 最高分别为 6.67、5.58、5.78 ms。返回运行中终端的专项通过。
+
 ## Phase 2
 
 **窗口内的每次切换，都能预见去处。** 重点为 `WorkbenchController`、`TabBar`、`TileView`、`MainMenu`、`OpenListViews`、`PanelNavigation`。
@@ -122,6 +148,15 @@ conversation relay: off
 
 **过关**　2 窗口、12 个同名及长名标签、4 面板、放大、跨窗移动、关掉上个目标、连续 A→B→C→A、输入法组字和连按都要覆盖。重复切换不新增历史垃圾。检查第一响应者、可见 ID、剪贴板去向、终端 PID、焦点恢复。跑 `WindowTests`、`RegionTests`、`OpenListTests`、`PanelNavigationTests`、`WorkbenchTests` 和布局样本。用户实测触控板、拖动取消及中文输入留在 Phase 8。
 
+### 切换交付记录
+
+2026-12-26　[试用路径、覆盖与限制](./ui-review/phase2.md) · [两轮计时](./ui-review/phase2/switching.md)
+
+- `PanelNavigation`、`OpenList`、`OpenListViews` 与 `ProjectWindowModel` 提供窗口分组、上次面板、已加载文件行或终端目录、放大去向及失效提示。空查询优先切回上个面板，新建入口仍可用。主菜单沿用原快捷键并复测。
+- `WorkbenchWindow`、`WorkbenchController` 与 `WindowSidebar` 统一命中、非当前面板菜单及关闭后的目标。`WindowBar` 支持窄窗拖动悬停，`TabBar` 仅在有效松手时改序，`TileView` 预演实际分屏位置。已更新项目概览。
+- `CoreTests ProjectTests TerminalTests GitTests`、21 项布局样本、两套互读均通过。两个窗口、12 个标签、四面板、独立粘贴板、输入法标记文本、冷标签取消和跨窗进程均有离屏覆盖。两轮项目切换 P95 最高 5.72 ms，标准跨标签绘制 17.36 ms，1440 pt 整窗绘制 19.14 ms。中位数与长尾在 Phase 7 复查。
+- 隐藏窗口的合成鼠标按下分为命中与控件处理两步核对。实际单击、触控板、拖动取消、中文输入与系统焦点留给 Phase 8。未启用真实钥匙串，搜索基准后置。未改首包，下一步在 Phase 3 完成 Git 审阅、源码往返和第二次签名交付。
+
 ## Phase 3
 
 **把 Git 变成能一直读下去的审阅区。** 主要改 `ProjectViews`、`Viewers`、`PanelViews`、`CodeView`、`CommitTable`、`ReadingHistory`，沿用 `GitDiff` 的双行号和区块数据。
@@ -131,6 +166,16 @@ conversation relay: off
 - 快速连选以最后一个为准。以仓库、快照、区段、路径和版本标识请求，后台解析，按需渲染可见行。误配成本高时退回行级高亮。二进制、重命名、超长行、截断和外部改写都说明实际状态，按需加载。刷新时保持活跃行和阅读位置。
 
 **过关**　3 个文件连审只需 1 次进入和 2 次移到下一项，源文件往返另测。覆盖快速连选 50 次、同一路径两种版本、删除、二进制、超大差异、合并提交、空仓库和失效仓库。最后选中、路径、行号、文本和源版本完全一致，取消后无旧内容覆盖。跑 `GitTests ProjectTests`、大仓库与差异首屏基准，交付第二个独立签名包。
+
+### 审阅版交付记录
+
+2026-12-26　[Workspace 0.1.0 (1)](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p3/Workspace.app) · [试用、离屏图与签名](./ui-review/phase3.md) · [两轮明细](./ui-review/phase3/timing.md)
+
+- GitKit 保留两侧的完整对象编号。ProjectKit 的 Viewers、ReviewSource、ReadingHistory、DiffLayout、DiffColumns 和 CodeView 负责版本核验、词级高亮、区块导航、统一差异与左右同步滚动。ProjectWindowModel、ProjectSession、TreeAndCommitViews、ProjectViews、PanelViews 和 CommitTable 协调筛选、焦点、变更刷新和父提交比较。已更新项目概览。
+- 四组回归、7 项 Release 专项与两轮基准通过。连续看 3 个文件只需一次进入和两次向下。覆盖 50 次快速连选、同路径两版、删除、合并父提交与失效仓库。两轮候选 P95 最高为差异首次 52.04、热态 46.42、5 万文件状态 292.99、首 100 条日志 19.69 ms。
+- 热态中位数增加约 4–5 ms，第二轮热态 P95 较基线慢约 26%。第一轮状态读取也较慢，Phase 7 复核并补计状态未就绪的整体等待。大差异、长行与不可读源码有明确边界。真实钥匙串未启用。临时签名和旧包保护已核验，真机判断仍由 Phase 8 完成。下一步 Phase 4 只用隔离仓库验证写操作和恢复。
+
+2026-12-27　[复测](./ui-review/phase7/timing.md)后，可信仓库的状态和引用在同一次刷新中并行，分支或 HEAD 不符时重读。差异高亮跳过相同首尾并合并相邻区间。状态就绪 P95 72.81 / 81.30 ms，已有状态下热态差异 34.11 / 33.68 ms。原版热态为 33.16 / 28.67 ms，仍有额外开销。
 
 ## Phase 4
 
@@ -143,6 +188,14 @@ conversation relay: off
 
 **过关**　使用临时工作仓库和本地 bare 远端，逐项核对提交树、分支、索引、工作区和远端引用。覆盖部分暂存、取消、并发窗口改选、外部改写、拒绝推送、合并 / 变基冲突和恢复。取消时仓库无新增写入，失败不丢草稿、不重复提交。跑 `GitTests ProjectTests` 并核对窄宽两种确认界面。
 
+### Git 操作交付记录
+
+2026-12-26　[验证记录与复测命令](./ui-review/phase4.md) · [宽窗](./ui-review/phase4/wide.png) · [窄窗](./ui-review/phase4/narrow.png) · [推送](./ui-review/phase4/push.png) · [冲突](./ui-review/phase4/conflict.png)
+
+- GitKit 的 GitWriteCheck、GitCommitPreview、GitClient、GitRepository、GitWrites 组合临时索引和对象，复核候选版本、分支、引用、操作、配置与文件变化。ProjectKit 的 CommitModel、CommitReview、CommitReviewView、GitActions、ProjectSession、GitText、BranchViews、TreeAndCommitViews、PanelViews、ProjectViews 与 WorkspaceApp 的 ProjectPanels 接入确认、同步和恢复。已更新概览。
+- 取消核对后测试仓库内普通文件逐字节一致。部分暂存的两个版本分别核对，提交结果与工作区保留内容正确。旧确认不能覆盖另一窗口的选择、外部写入或改向的目标。提交成功而推送失败时显示编号，重试后核对 bare 引用和提交总数。合并与变基覆盖继续、中止及适用的跳过。
+- 四组回归通过，合计报告 175 项，含 7 项默认跳过。离屏复查修正了窄窗保留项不可见的问题。未连接真实远端或使用真实凭据。仍需 Phase 7 整体验证和 Phase 8 真机验收。两个已有包未改动，下一步 Phase 5 搜索与阅读。
+
 ## Phase 5
 
 **同一个搜索入口，各自清楚的范围。** 在 `OpenList`、`FilePalette`、`TextResults` 共用外观、输入方式、取消和去向提示，继续分开调用原有索引与扫描。`⌘P` 默认已打开的对象，保留最近项目、服务器等现有能力。`>` 进入受限命令。双 Shift 或 `⌥⌘O` 直接到项目文件，`⇧⌘F` 到项目正文，`⌘F` 留给当前内容。切范围保留查询并写明根目录。没有项目时明确提示选择范围。
@@ -151,6 +204,17 @@ conversation relay: off
 - 文件树、面包屑、同文件查找、Markdown 目录、链接、图像与外部编辑沿用同一个位置。`⇧⌘J` 定位，`⇧⌘M` 切换阅读 / 源码。改宽度、延迟加载或文档变化时优先保留当前段落。长文档拆分排版，背景任务分批可取消。
 
 **过关**　重名路径、中文、无命中、忽略项、链接越界、权限不足、固定面板和文件被删均有明确行为。跑 `ProjectTests ReaderTests`，核对 5 万路径、100 MiB 正文、极长代码块、120 次开关后的内存和定位误差。
+
+### 搜索与阅读交付记录
+
+2026-12-26　[验证与试用路径](./ui-review/phase5.md) · [正文](./ui-review/phase5/text.png) · [文件](./ui-review/phase5/files.png) · [筛选](./ui-review/phase5/filters.png) · [原版](./ui-review/phase5/before.png)
+
+- WorkspaceApp 的 SearchSurface、OpenList、FilePalette 和 TextResults 统一范围、快捷键、输入与去向提示。切换保留查询，预览不改历史。ProjectKit 的 FileSearch 和 FilePreview 限制读取位置和大小，确认时重新核验。MarkdownPane 和 Viewers 在外部保存后按原行或邻近标题复位。已更新 README 和概览。
+- ReaderKit 的 MarkdownSource、MarkdownRenderer、ReaderStorage 和 ReaderView 分批解析、排版和释放大文档，优先处理最后的跳转。短文档仍用连续存储。45,000 行代码的 7 个定位检查均无偏差。单个 1 MiB 代码块首屏后的最长主线程占用 P95 两轮均为 1 ms。
+- 两组 Release 回归报告 111 项，含 6 项默认跳过。另跑文件、正文与开关专项。初测输入就绪退化，改为获得焦点后再填充无最近记录时的默认列表。复测两轮热态 P95 最多为输入 18.61 ms、路径 43.09 ms，正文首批 65.62 ms、取消 6.03 ms。120 次开关后模型、浮层、输入框无残留。
+- 万行表格首屏提前，全部送达约需原版两倍时间。阅读基准结束时内存更高。Phase 7 复核首次搜索、表格、内存回落和忙时停顿，Phase 8 仍需用户实测。两个已有试用包未变。下一步 Phase 6 终端与其他界面。
+
+2026-12-27　[复测](./ui-review/phase7.md)后，长文缩小首段，万行表格保留百行排版并合并交付，整段用原生文本存储。阅读视图拆除时清空正文，销毁时解开文本容器和存储的关联。已复核短表格与分段长文交替重载、位置和选区，保留离屏内存数据。
 
 ## Phase 6
 
@@ -161,6 +225,15 @@ conversation relay: off
 - 收齐菜单、现有偏好、新增面板、空白页、错误提示、确认框和加载态。图标按钮与菜单同名。普通成功就地反馈，只有阻断工作或需要决定时打断输入。长中文和辅助字号不能把取消或主操作挤出窗口。
 
 **过关**　受控 PTY、模拟服务器及合成账号验证高速输出、缩放、断线、取消、过期数据、认证失败和局部刷新。覆盖 `TerminalTests SSHTests AccountsTests` 及各账号提供方测试。真实输入和可见对比度交给用户，日常试用不要求真实凭据或连接。
+
+### 终端与其他界面交付记录
+
+2026-12-27 · [试用、离屏对照与复测命令](./ui-review/phase6.md) · [终端回滚](./ui-review/phase6/scroll.png) · [窄面板账号](./ui-review/phase6/narrow-failure.png)
+
+- `WorkspaceTerminalView` 与 `TerminalSession` 复用原来的 PTY、焦点和滚动回调。普通、分屏与项目终端都能调字号和回到最新。修正浅色窗口下按钮与黑色终端底色混在一起的问题。受控输出再写 5,200 行后，阅读位置和选区不变。
+- `SSHSession`、`SSHPanel`、`OpenList` 和服务器表单显示真实事件和下一步操作，连接前复核目标，不自动重连。账号卡片显示剩余额度、重置与成功时间，单行刷新保留位置。工作台统一菜单与图标文字、快捷键偏好和长清单确认。未改变连接或登录权限。
+- Release 八组共报告 230 项，218 项通过，12 项按条件跳过，另排除 3 个真实客户端测试组。双击 Shift 曾有一次未打开查找框，隔离鼠标按键后原测试整组通过，再独立复跑三次通过。回环服务器验证错误口令、取消、重试与异常退出。未使用真实钥匙串、账号或外部远端。
+- 四路输出 20 秒，回显 P95 4.83 ms，重排加离屏绘制 P95 28.74 ms，最长 81.18 ms。Phase 7 按同输入复查两轮、核验兼容并单独打包。此前两个试用包未改动。真机输入、旁白和可见对比度仍待 Phase 8。
 
 ## 工程预算
 
@@ -192,7 +265,20 @@ conversation relay: off
 
 助手使用命令行、临时主目录、隔离 PTY 和离屏容器。不启动图形应用、不做界面自动化，不访问真实钥匙串、账号、生产 SSH 或远端。测试跳过和未覆盖系统版本如实记录，签名通过不等于真机已验收。
 
+### 候选复测
+
+2026-12-27　首次整组对照中，Git 首次选中 P95 为 12.17 / 11.62 ms，基线 6.73 / 7.11 ms。终端为 11.62 / 13.84 ms，基线 8.23 / 9.67 ms。Git 首次焦点及排版也连续慢于原版 20% 以上。已重开 Phase 1 的窗口路径，保留两个已交付试用包。本次补测还发现外观切换后，提前解析的半透明标签颜色可能沿用创建控件时的深色外观。先修正再做完整对照。
+
+2026-12-27　**UI-B7 交付。** [候选版](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p7/Workspace.app) 为 0.1.0 (1)，arm64，本机临时签名。对实际包执行 `codesign --verify --deep --strict` 通过。原版、首版和审阅版保留，未安装、提交、发布或操作用户数据。
+
+- [三分钟试用、退回、13 对离屏图及偏差](./ui-review/phase7.md) · [两轮 Release 计时](./ui-review/phase7/timing.md) · [复测步骤](./ui-review/phase7/reproduce.md)。1440 pt 跨项目切换含整窗绘制 P95 从 50.51 / 50.25 降到 16.80 / 16.40 ms。同项目两种布局热切换 P95 最高 7.35 ms，焦点误投 0。复用文档每 100 次阅读与源码往返静置 5 秒，增幅最高约 0.16%。额外压力样本每次新建并销毁独立阅读视图，预热后首组增长 10.3%，超过 10% 参考线。四类跟踪对象均已释放。保留慢样本和大文档内存记录，真机继续观察。
+- `Scripts/test.sh --isolated` 全部 11 组，291 项执行通过，15 项默认跳过，其中 8 项另外跑过 Release。其余涉及钥匙串、本地登录和 SSH 密码环境。另过滤 5 项真实客户端测试。21 项原型排布、两组 v2 与四次跨版本布局及项目记录互读均通过。差异和新增文件已检查。
+- 主程序 SHA-256 `59367ca626f79b6b267ccbf3027fb938d17eccccd379c1cad883f732a200818c`。[源码差异](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p7/source.patch) SHA-256 `6580eec7cd79f33d46a639e1fb5cc5a8ed24e83ab67b72a04fb1b0bbf40ec6a2`。工作区保留全部修改，补丁无需重新应用。
+- 全屏、跨屏、动效、输入法、辅助功能、日常使用以及 WebStorm 比较须由用户实测。只余 Phase 8，单独交接 UI-B8，准备可重置样本、任务与记录，保留用户明确验收关口。
+
 ## Phase 8
+
+[候选与三条路径](./ui-review/phase8.md) · [三方计时任务](./ui-review/phase8.md#计时任务) · [本轮记录](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p8/run01/record.md) · [进度与恢复条件](#用户实测进度)
 
 **由用户在 Mac 上判断是否愿意日用，和 WebStorm 逐项比较。** 助手先提供可直接打开的候选、可重置的合成项目、三条试用路径和记录方式。三分钟先看方向，再做对比。试用可以只用鼠标开始，查快捷键不计作成功发现入口。
 
@@ -214,9 +300,17 @@ conversation relay: off
 - **拟定通过线**　A、B 对现版各省至少 20% 时间或减少至少 2 次动作，且用时不变慢。对 WebStorm 的四项里至少三项中位用时快 15% 以上，必须含 A、B，其余项慢幅不超过 10%。所有完成结果正确，零误投输入、丢工作或错误写入。高级感、简洁度、切换连续性分开给 1–5 分，每项至少 4 分，用户明确认为整体优于对照并愿意日用。感受一般就记录原话和具体卡点，回到责任阶段。
 - 另核实全屏、真实输入法、减少动画、旁白和至少一次日常工作。反馈可用文字，图或录像自愿且需脱敏。缺 WebStorm 实测时仅报告已测提升，保留比较待验。缺必需证据或明确认可，将本阶段记 `blocked` 并记录要补的任务、版本和恢复条件。先核对已收到的部分，不能让用户重复给证据。结论始终限定在实际任务，任何未通过的必需项都阻止整体验收。
 
+### 用户实测进度
+
+2026-12-27 · UI-B8 已复核候选 `dist/ui-p7/Workspace.app` 0.1.0 (1)，主程序摘要前 12 位 `59367ca626f7`。原版按上阶段退回入口 `dist/Workspace.app`（`52b79e351147`）标识。两者版本号相同，需按路径区分。工程计时的源码基线 `207b729` 与真机所用原版分别记录。
+
+- [试用指南](./ui-review/phase8.md)与[脚本](./ui-review/phase8/trial.py)已就绪。`dist/ui-p8/run01` 下 18 个独立仓库均在初始状态，三方同组输入一致。另在临时副本验证重建不覆盖、正确和错误提交、记录汇总。候选 Release GitKit 实读 Atlas 三份差异，5 组预览取消后文件内容不变，再提交与预览一致。[答案与验证边界](./ui-review/phase8/verify.md#准备检查)另列。README 与概览区分本轮和旧版的试用入口。未改变应用或构建输入。
+- 已核对本轮记录和历史清单。上轮的待验项、离屏图、基准和模拟计时均不能提供本次真机成绩。尚未收到当前候选的三条路径结果、三方 A–D 原始记录、系统辅助功能及至少一次日用反馈、三项评分或明确认可。未启动 GUI，未操作真实数据、凭据或外部远端。
+- **恢复条件**　用户可分批提供脱敏文字或填[记录表](/Users/roderick/gitlocal/dlyqs/workspace/dist/ui-p8/run01/record.md)。同一会话先核对构建、环境、三方各任务三次的时间、动作、结果及错误，按上文规则计算中位数。补齐真机、日用、评分与明确结论，只追问缺项。已证实问题回到责任阶段处理并复核。缺少 WebStorm 的同任务数据时保留比较待验。只有必需项全部通过且用户明确认可整体优于对照、愿意日用，才可完成验收。保留 auto 与当前批次，不另开会话。
+
 ## 评审后的执行约定
 
-普通执行以本文件为准。以下命令均为评审后可选示例，本次仅提出计划。
+普通执行以本文件为准。下列命令是评审后的可选示例，生效范围以阶段主表旁的用户授权为准。
 
 - **先看一版**　`执行 docs/ui-plan.md 的 Phase 1，交付试用 app 后停止。`
 - **连续做到审阅版**　`高效执行 docs/ui-plan.md 到 Phase 3。`

@@ -7,12 +7,18 @@ import WorkspaceCore
 struct SearchSelection: ViewModifier {
     let selected: Bool
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var solid
 
     func body(content: Content) -> some View {
         content
-            .background(selected ? Color.accentColor.opacity(0.24) : .clear, in: .rect(cornerRadius: 6))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(solid ? Color(nsColor: .controlBackgroundColor) : Color.accentColor.opacity(0.16))
+                }
+            }
             .overlay {
-                if selected && contrast == .increased {
+                if selected && (contrast == .increased || solid) {
                     RoundedRectangle(cornerRadius: 6).strokeBorder(.primary, lineWidth: 2).allowsHitTesting(false)
                 }
             }
@@ -30,13 +36,13 @@ struct OpenListView: View {
         if items.isEmpty {
             VStack(spacing: 6) {
                 Text(model.emptyTitle).font(.headline)
-                Text("缩短关键词或清空搜索，按 Esc 返回").foregroundStyle(.secondary)
+                Text("缩短关键词或清空搜索，按 Esc 返回").foregroundStyle(Color.primary.opacity(0.82))
             }.frame(maxWidth: .infinity, minHeight: 80).accessibilityElement(children: .combine)
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    if index == 0 || items[index - 1].section != item.section {
-                        Text(item.section.rawValue).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                    if index == 0 || items[index - 1].heading != item.heading {
+                        Text(item.heading).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.primary.opacity(0.82))
                             .frame(height: Self.headerHeight, alignment: .bottomLeading).padding(.horizontal, 8).padding(.bottom, 2)
                             .accessibilityAddTraits(.isHeader)
                     }
@@ -51,17 +57,29 @@ struct OpenListView: View {
         return HStack(spacing: 2) {
             Button { model.open(item, inNewTab: NSEvent.modifierFlags.contains(.command)) } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: item.symbol).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
+                    if item.section == .opened {
+                        Image(systemName: item.symbol).font(.system(size: 14, weight: .medium))
+                            .frame(width: 28, height: 28)
+                            .foregroundStyle(.primary)
+                            .background(Color.accentColor.opacity(0.12), in: .rect(cornerRadius: 7))
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: item.symbol).frame(width: 18).foregroundStyle(Color.primary.opacity(0.82)).accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title).lineLimit(1).truncationMode(.middle)
+                        Text(item.title).fontWeight(item.section == .opened ? .semibold : .regular)
+                            .lineLimit(1).truncationMode(.middle)
                         if !item.subtitle.isEmpty {
-                            Text(item.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text(item.subtitle).font(.system(size: 12)).foregroundStyle(Color.primary.opacity(0.82))
                                 .lineLimit(1).truncationMode(.middle)
                         }
                     }
                     Spacer(minLength: 8)
-                    Text(item.note).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Text(item.note).font(.system(size: 12)).foregroundStyle(Color.primary.opacity(0.82)).lineLimit(1).truncationMode(.middle)
                         .layoutPriority(item.subtitle.isEmpty ? 0 : 1)
+                    if item.section == .opened {
+                        Image(systemName: "return").opacity(isSelected ? 1 : 0).accessibilityHidden(true)
+                    }
                 }
                 .frame(maxHeight: .infinity).contentShape(.rect)
             }
@@ -74,14 +92,14 @@ struct OpenListView: View {
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: item.subtitle.isEmpty ? Self.rowHeight : 44)
+        .frame(height: item.subtitle.isEmpty ? Self.rowHeight : 48)
         .modifier(SearchSelection(selected: isSelected))
         .background(!isSelected && model.hovered == item.id ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 6))
         .onHover { inside in
             if inside { model.hovered = item.id } else if model.hovered == item.id { model.hovered = nil }
         }
         .contextMenu { menu(commands) }
-        .help(item.detail)
+        .help(item.help)
     }
 
     private func menu(_ commands: [OpenCommand]) -> some View {
@@ -105,7 +123,7 @@ struct OpenListScroll<Header: View>: View {
                 }
                 .padding(8).frame(maxWidth: maxWidth).frame(maxWidth: .infinity)
             }
-            .onChange(of: model.selected?.id) { _, id in if let id { proxy.scrollTo(id) } }
+            .onChange(of: model.selected?.id, initial: true) { _, id in if let id { proxy.scrollTo(id) } }
         }
     }
 }
@@ -118,11 +136,22 @@ struct EmptyTabView: View {
     var body: some View {
         OpenListScroll(model: model, maxWidth: 560) {
             HStack {
-                Text("打开").font(.system(size: 15, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("打开").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button(action: search) { Label("搜索 ⌘P", systemImage: "magnifyingglass") }
+                Button(action: search) {
+                    ViewThatFits {
+                        Label("搜索并打开 ⌘P", systemImage: "magnifyingglass")
+                        Image(systemName: "magnifyingglass")
+                    }
+                }
+                .accessibilityLabel("搜索并打开").help("搜索并打开（⌘P）")
             }
             .padding(.horizontal, 8).padding(.top, 16)
+            ViewThatFits(in: .horizontal) {
+                Text("↑↓ 选择　↩ 打开　⌘↩ 在新标签页打开")
+                Text("↑↓ 选择　↩ 打开")
+            }
+            .font(.system(size: 12)).foregroundStyle(Color.primary.opacity(0.82)).padding(.horizontal, 8)
         }
     }
 }
@@ -198,6 +227,9 @@ final class BlankPanel: PanelContent {
 @MainActor
 final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let launcher: Launcher
+    let files: FilePalette
+    private var presents = false
+    private var origin: UUID?
     private(set) var panel: NSPanel?
     private(set) var model: OpenListModel?
     private weak var parent: NSWindow?
@@ -207,7 +239,12 @@ final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         queryEditor.forField(client, in: sender)
     }
 
-    init(launcher: Launcher) { self.launcher = launcher }
+    init(launcher: Launcher) {
+        self.launcher = launcher
+        self.files = FilePalette(projects: launcher.projects)
+        super.init()
+        self.files.opened = self
+    }
 
     func toggle(over window: NSWindow?, tabsOnly: Bool = false) {
         if panel != nil {
@@ -217,14 +254,30 @@ final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
         let panel = make(tabsOnly: tabsOnly)
         parent = window
+        presents = true
         panel.present(over: window)
     }
 
     /// 创建面板，不显示。
-    func make(tabsOnly: Bool = false) -> PalettePanel {
+    func make(tabsOnly: Bool = false, query: String = "") -> PalettePanel {
         let model = OpenListModel(launcher: launcher, isSearch: true, tabsOnly: tabsOnly)
-        let created = PalettePanel(title: tabsOnly ? "全部标签" : "搜索并打开", size: NSSize(width: 560, height: 420))
-        let content = PaletteView(model: model)
+        let title = tabsOnly ? "全部标签" : "搜索并打开"
+        model.query = query
+        let desk = launcher.workbench()
+        origin = desk.focusedPanel
+        parent = desk.focusedWindow.flatMap(desk.window)
+        let created = PalettePanel(title: title, size: tabsOnly ? NSSize(width: 560, height: 420) : PalettePanel.searchSize)
+        let list = NSHostingView(rootView: VStack(spacing: 0) {
+            Divider()
+            OpenListScroll(model: model, showsMore: false) { EmptyView() }
+            Divider()
+            SearchHint(model: model).padding(.horizontal, 16).padding(.vertical, 12)
+        })
+        list.sizingOptions = []
+        list.safeAreaRegions = []
+        let content = SearchSurface(title: title, scope: tabsOnly ? nil : .opened, root: launcher.projects.current?.session.path,
+                                    placeholder: tabsOnly ? "搜索标签、面板或提醒" : "切换面板、打开项目或服务器，输入 > 查找操作",
+                                    query: query, list: list) { [weak self] in self?.switchScope($0) }
         content.field.delegate = self
         created.contentView = content
         created.initialFirstResponder = content.field
@@ -232,6 +285,7 @@ final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         created.onKeyEquivalent = { [weak self] in self?.handle($0) ?? false }
         model.willOpen = { [weak self] in self?.close() }
         model.onCancel = { [weak self] in self?.close() }
+        model.onProblem = { [weak created] in created?.announce($0) }
         model.onMove = { [weak created] item in
             // 焦点仍在输入框，旁白不会自动读出选中项。
             created?.announce(item.spokenLabel)
@@ -241,11 +295,33 @@ final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         return created
     }
 
+    func showOpened(query: String, display: Bool) {
+        let created = make(query: query)
+        presents = display
+        if display { created.present(over: parent) }
+    }
+
+    func switchScope(_ scope: SearchScope) {
+        guard scope != .opened, let model, !model.tabsOnly,
+              (panel?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+        let desk = launcher.workbench()
+        guard let id = origin, desk.focusedPanel == id, desk.focusedWindow.flatMap(desk.window) === parent,
+              launcher.projects.current != nil || (desk.content(id) as? TerminalPanel)?.currentDirectory != nil else {
+            model.unavailable("请先切到项目面板，或按 ⌘O 选择文件夹")
+            return
+        }
+        let display = presents, term = model.query
+        close()
+        files.show(id, scope: scope, term: term, display: display)
+    }
+
     func close() {
         guard let closing = panel else { return }
         let wasKey = closing.isKeyWindow
         panel = nil
         model = nil
+        presents = false
+        origin = nil
         queryEditor.finish(in: closing)
         closing.delegate = nil
         closing.close()
@@ -257,6 +333,10 @@ final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func handle(_ event: NSEvent) -> Bool {
         if (panel?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
         if model?.handleKeyEquivalent(event) == true { return true }
+        if let next = SearchScope.shortcut(event), next != .opened, model?.tabsOnly == false {
+            switchScope(next)
+            return true
+        }
         guard event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased(), !"xcvazqh".contains(key),
               key != "p" || !event.modifierFlags.intersection([.shift, .option]).isEmpty else { return false }
         close()
@@ -264,11 +344,17 @@ final class SearchPalette: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) { close() }
-    func controlTextDidChange(_ notification: Notification) { if let field = notification.object as? NSTextField { model?.query = field.stringValue } }
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field === panel?.initialFirstResponder,
+              (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+        model?.query = field.stringValue
+    }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool { !textView.hasMarkedText() && (model?.handle(command) ?? false) }
 }
 
 final class PalettePanel: NSPanel {
+    static let searchSize = NSSize(width: 680, height: 520)
+
     convenience init(title: String, size: NSSize) {
         self.init(contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: true)
         self.title = title
@@ -280,8 +366,13 @@ final class PalettePanel: NSPanel {
     }
 
     func present(over window: NSWindow?) {
-        let size = self.frame.size, area = window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        let area = window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
         let frame = window?.frame ?? area
+        if contentView is SearchSurface {
+            let width = min(self.frame.width, max(500, frame.width - 24), area.width)
+            setContentSize(NSSize(width: width, height: min(self.frame.height, area.height)))
+        }
+        let size = self.frame.size
         // 位于窗口上部居中，但不超出屏幕。
         setFrameOrigin(NSPoint(x: max(area.minX, min(area.maxX - size.width, frame.midX - size.width / 2)),
                                      y: max(area.minY, min(area.maxY, frame.maxY - 70) - size.height)))
@@ -304,55 +395,10 @@ private struct SearchHint: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Text("↑↓ 选择")
+            if model.problem == nil { Text("↑↓ 选择") }
             Text(model.hint).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
-        }.font(.system(size: 11)).foregroundStyle(.secondary)
+            if model.problem == nil && model.selected != nil { Text("Esc 返回") }
+        }.font(.system(size: 12)).foregroundStyle(model.problem == nil ? Color.primary.opacity(0.82) : .primary)
     }
-}
-
-private final class PaletteView: NSVisualEffectView {
-    let field = NSTextField()
-
-    init(model: OpenListModel) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 560, height: 420))
-        material = .popover
-        state = .active
-        field.placeholderString = model.tabsOnly ? "搜索标签、面板或提醒" : "搜索面板、项目、服务器或账号，输入 > 查找操作"
-        field.font = .systemFont(ofSize: 18)
-        field.isBordered = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.cell?.usesSingleLineMode = true
-        field.cell?.isScrollable = true
-        field.setAccessibilityLabel(model.tabsOnly ? "搜索全部标签" : "搜索并打开")
-        let icon = NSImageView(image: NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)!)
-        icon.contentTintColor = .secondaryLabelColor
-        icon.symbolConfiguration = .init(pointSize: 16, weight: .regular)
-        let separator = NSBox()
-        separator.boxType = .separator
-        let list = NSHostingView(rootView: OpenListScroll(model: model, showsMore: false) { EmptyView() })
-        list.sizingOptions = []
-        // 内容在标题栏区域内，不需要再留出安全区。
-        list.safeAreaRegions = []
-        let hint = NSHostingView(rootView: SearchHint(model: model))
-        hint.sizingOptions = []
-        hint.safeAreaRegions = []
-        for view in [icon, field, separator, list, hint] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16), icon.centerYAnchor.constraint(equalTo: field.centerYAnchor), icon.widthAnchor.constraint(equalToConstant: 20),
-            field.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8), field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            field.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            separator.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 12), separator.leadingAnchor.constraint(equalTo: leadingAnchor), separator.trailingAnchor.constraint(equalTo: trailingAnchor),
-            list.topAnchor.constraint(equalTo: separator.bottomAnchor), list.leadingAnchor.constraint(equalTo: leadingAnchor), list.trailingAnchor.constraint(equalTo: trailingAnchor),
-            list.bottomAnchor.constraint(equalTo: hint.topAnchor, constant: -6),
-            hint.heightAnchor.constraint(equalToConstant: 18), hint.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            hint.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16), hint.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-        ])
-    }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 }

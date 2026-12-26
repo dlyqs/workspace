@@ -7,6 +7,13 @@ import TerminalKit
 @testable import WorkbenchKit
 import WorkspaceCore
 
+/// 此组只保存非密码配置，始终隔离系统钥匙串。
+private struct OfflinePasswords: SSHPasswordStorage {
+    func password(profile: UUID, target: SSHTarget) throws -> String? { nil }
+    func save(_ password: String, profile: UUID, target: SSHTarget) throws { Issue.record("不应保存密码") }
+    func removeAll(profile: UUID) throws {}
+}
+
 /// 打开列表、搜索与菜单。窗口只在内存中创建，从不显示，也不连接服务器。
 @Suite(.serialized) @MainActor struct OpenList {
     @MainActor final class App {
@@ -15,13 +22,13 @@ import WorkspaceCore
         private(set) var projects: ProjectCoordinator!
         private(set) var launcher: Launcher!
 
-        init(_ box: Fixture, offlineServer: SSHProfile? = nil) {
+        init(_ box: Fixture, offlineServer: SSHProfile? = nil, preferences: UserDefaults = .standard, allowStart: Bool = true) {
             let paths = AppPaths(root: box.root.appendingPathComponent("support"))
-            servers = SSHLibrary(store: SSHProfileStore(paths: paths), passwords: PasswordStore(service: "app.workspace.tests.\(UUID().uuidString)"),
+            servers = SSHLibrary(store: SSHProfileStore(paths: paths), passwords: OfflinePasswords(),
                                  command: SSHCommand(extraArguments: ["-F", "none"]))
             projects = ProjectCoordinator(library: box.library) { [unowned self] in workbench }
             launcher = Launcher(servers: servers, projects: projects) { [unowned self] in workbench }
-            workbench = WorkbenchController(store: LayoutStore(paths: paths), showsWindows: false, makeContent: { [unowned self] in
+            workbench = WorkbenchController(store: LayoutStore(paths: paths), showsWindows: false, preferences: preferences, makeContent: { [unowned self] in
                 switch $0.kind {
                 case let .terminal(directory): TerminalPanel(directory: directory)
                 case .project: projects.makeContent($0)!
@@ -36,7 +43,8 @@ import WorkspaceCore
                 return OpenListHost(model: model, content: EmptyTabView(model: model) {})
             }
             workbench.onLayoutChange = { [unowned self] in launcher.layoutChanged() }
-            workbench.restore()
+            launcher.installNavigation()
+            workbench.restore(allowStart: allowStart)
         }
 
         var kinds: [PanelDescriptor.Kind] { workbench.layout.panels.map(\.kind) }
@@ -63,6 +71,11 @@ import WorkspaceCore
             let panel = try #require(app.workbench.focusedPanel)
             try await app.servers.save(SSHProfile(name: "Tōkyō 构建机", host: "192.0.2.1", user: "ops", authentication: .agent), password: nil)
             #expect(app.launcher.items(matching: "示例").map(\.action) == [.reveal(panel), .project(path: box.project.path, again: true)])
+            let server = try #require(app.launcher.items(matching: "OPS").first)
+            #expect(server.note == "未连接")
+            #expect(!server.spokenLabel.contains("192.0") && !server.help.contains("ops") && !server.help.contains("192.0"))
+            let unnamed = SSHProfile(name: "server.example", host: "server.example", authentication: .agent)
+            #expect(!unnamed.displayName.contains(unnamed.host))
             #expect(app.titles("tokyo") == ["Tōkyō 构建机"] && app.titles("构建 192.0") == ["Tōkyō 构建机"] && app.titles("OPS") == ["Tōkyō 构建机"])
             #expect(app.titles("服务器 添加") == ["添加服务器"] && app.titles("没有这个").isEmpty && app.titles("  ").count == 7)
             app.workbench.close(panel)
@@ -186,7 +199,12 @@ import WorkspaceCore
             _ = try await save(nil) { $0.host = "192.0.2.1"; $0.name = "甲" }
             let profile = try #require(app.servers.profiles.first)
             #expect(app.titles("甲") == ["甲"])
+            let snapshot = OpenListModel(launcher: app.launcher, isSearch: true)
+            let old = try #require(snapshot.items.first { $0.action == .server(profile.id) })
+            let originalCount = app.kinds.count
             _ = try await save(profile) { $0.name = "乙" }
+            snapshot.open(old)
+            #expect(app.kinds.count == originalCount && snapshot.problem?.contains("已变更") == true)
             #expect(app.titles("甲").isEmpty && app.titles("乙") == ["乙"] && app.servers.profiles.map(\.id) == [profile.id])
             let item = try #require(app.launcher.items(matching: "乙").first)
             #expect(app.launcher.commands(for: item).map(\.title) == ["连接", "编辑", "删除"])
@@ -232,17 +250,19 @@ import WorkspaceCore
         try await withFixture { box in
             let app = App(box), palette = SearchPalette(launcher: app.launcher)
             let panel = palette.make(), model = try #require(palette.model)
-            #expect(model.selected?.title == "终端")
+            let origin = try #require(app.workbench.focusedPanel)
+            #expect(model.selected?.action == .reveal(origin))
             model.query = "账"
             #expect(model.selected?.title == "账号总览")
             model.query = "无此内容"
             #expect(model.selected == nil && model.handle(#selector(NSResponder.insertNewline(_:))) && palette.panel != nil, "没有结果时回车不动作")
             model.query = ""
             for _ in 0..<model.items.count { model.move(1) }
-            #expect(model.selected?.title == "终端", "到末尾后回到开头")
+            #expect(model.selected?.action == .reveal(origin), "到末尾后回到开头")
             model.move(-1)
             #expect(model.selected?.title == "账号总览")
-            model.query = "终端"
+            model.query = "新建 终端"
+            #expect(model.selected?.action == .terminal)
             let copy = try key("c"), find = try key("p"), enter = try key("\r"), close = try key("w")
             #expect(!panel.performKeyEquivalent(with: copy) && !panel.performKeyEquivalent(with: find) && palette.panel != nil)
             #expect(panel.performKeyEquivalent(with: enter) && palette.panel == nil)
@@ -279,7 +299,7 @@ import WorkspaceCore
                 #expect(keys[key] == nil, "\(key)：\(keys[key] ?? "") 与 \(item.title)")
                 keys[key] = item.title
             }
-            let expected = ["⌥⌘O": "在项目中查找文件", "⌘F": "查找", "⇧⌘F": "在项目中查找正文", "⌘O": "打开文件夹", "⌘T": "新建标签页", "⌥⌘N": "新建面板", "⌥⌘P": "回到上一个面板", "⇧⌘W": "关闭标签页", "⌘N": "新建终端", "⇧⌘N": "新建 macOS 窗口", "⌘P": "搜索并打开", "⌘1": "第 1 个标签页", "⌘9": "最后一个标签页",
+            let expected = ["⌘=": "放大终端字号", "⌘-": "缩小终端字号", "⌘0": "还原终端字号", "⌥⌘O": "在项目中查找文件", "⌘F": "查找", "⇧⌘F": "在项目中查找正文", "⌘O": "打开文件夹", "⌘T": "新建标签页", "⌥⌘N": "新建面板", "⌥⌘P": "回到上一个面板", "⇧⌘W": "关闭标签页", "⌘N": "新建终端", "⇧⌘N": "新建 macOS 窗口", "⌘P": "搜索并打开", "⌘1": "第 1 个标签页", "⌘9": "最后一个标签页",
                             "⌘[": "后退到上一位置", "⌘]": "前进到下一位置", "⌥⌘0": "返回上一区域", "⌥⌘1": "终端", "⌥⌘2": "文件", "⌥⌘3": "Git", "⌘D": "向右分屏", "⇧⌘D": "向下分屏", "⌘W": "关闭面板", "⇧⌘\r": "放大或还原", "⌥⌘\u{F702}": "焦点左移"]
             for (key, title) in expected { #expect(keys[key] == title, "\(key)") }
 
@@ -323,6 +343,51 @@ import WorkspaceCore
                 }
             }
             palette.close()
+            await app.workbench.shutdown()
+        }
+    }
+}
+
+extension OpenList {
+    @Test func connectionSurfacesKeepActionsAndDetailsSeparate() async throws {
+        try await withFixture { box in
+            let profile = SSHProfile(name: "临时构建服务器 · 华东测试区", host: "build.example", user: "sample", authentication: .agent)
+            let app = App(box, offlineServer: profile)
+            let panel = SSHPanel(profile: profile, environment: SSHEnvironment(helper: box.root, savedPassword: { _, _ in nil }))
+            let draft = SSHProfileDraft(library: app.servers, original: nil) { Issue.record("无效端口不能保存") }
+            draft.name = String(repeating: "华东预发布", count: 12)
+            draft.host = "build.example"
+            draft.port = "99999"
+            draft.save()
+            #expect(draft.error?.contains("65535") == true && !draft.isSaving)
+            let form = NSHostingView(rootView: SSHProfileForm(draft: draft).dynamicTypeSize(.accessibility2)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            for (root, size, file) in [(panel.view, NSSize(width: 420, height: 260), "disconnected"),
+                                       (panel.view, NSSize(width: 150, height: 134), "compact"),
+                                       (form as NSView, NSSize(width: 440, height: 420), "server")] {
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
+                window.appearance = NSAppearance(named: .aqua)
+                window.contentView = root
+                try await Task.sleep(for: .milliseconds(80))
+                root.layoutSubtreeIfNeeded()
+                if root === panel.view {
+                    #expect(panel.session.state == .disconnected && panel.session.terminal.state == .idle)
+                    #expect(panel.session.terminal.view.isHidden && panel.title == profile.name)
+                    #expect(!panel.focusView.isHiddenOrHasHiddenAncestor && panel.focusView.bounds.width > 32)
+                    #expect(root.bounds.contains(root.convert(panel.focusView.bounds, from: panel.focusView)))
+                    #expect(panel.status?.action?.title == "连接")
+                }
+                let rep = try #require(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+                root.cacheDisplay(in: root.bounds, to: rep)
+                if let output = ProcessInfo.processInfo.environment["WORKSPACE_RENDER_DIR"] {
+                    try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: output).appendingPathComponent(file + ".png"))
+                }
+                window.contentView = nil
+            }
+            panel.connect()
+            await panel.close()
+            await Task.yield()
+            #expect(!panel.session.isActive && panel.session.terminal.state == .idle)
             await app.workbench.shutdown()
         }
     }

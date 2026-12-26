@@ -18,6 +18,9 @@ public struct GitDiff: Equatable, Sendable {
     }
 
     public var lines: [Line] = []
+    /// 来自同一次 diff 的完整对象编号。工作树一侧不一定已写入对象库。
+    public private(set) var oldBlob: String?
+    public private(set) var newBlob: String?
     public var isBinary = false
     public var isTruncated = false
 
@@ -27,14 +30,18 @@ public struct GitDiff: Equatable, Sendable {
     public var removed: Int { lines.count { $0.kind == .removed } }
 
     /// 解析单个文件的统一格式差异。
-    static func parse(_ data: Data, isTruncated: Bool) -> GitDiff {
+    static func parse(_ data: Data, isTruncated: Bool, rowLimit: Int = 120_000) -> GitDiff {
         var diff = GitDiff()
         diff.isTruncated = isTruncated
         var old = 0, new = 0, remainingOld = 0, remainingNew = 0
-        var raw = data.split(separator: 0x0A, omittingEmptySubsequences: false)
-        // 末行可能被截断在字符中间。
-        if isTruncated || raw.last?.isEmpty == true { raw = raw.dropLast() }
-        for bytes in raw {
+        // 大量短行时也要有界。逐行读取，避免为未显示的部分分配切片。
+        var start = data.startIndex
+        while start < data.endIndex {
+            if diff.lines.count >= rowLimit || Task.isCancelled { diff.isTruncated = true; break }
+            let end = data[start...].firstIndex(of: 10) ?? data.endIndex
+            if end == data.endIndex && isTruncated { break }
+            let bytes = data[start..<end]
+            start = end + 1
             // 是否属于差异正文由区块行数决定，正文本身也可能以 @@ 或 --- 开头。
             if remainingOld > 0 || remainingNew > 0 || bytes.first == UInt8(ascii: "\\") {
                 let text = String(decoding: bytes.dropFirst(), as: UTF8.self)
@@ -54,7 +61,13 @@ public struct GitDiff: Equatable, Sendable {
                 continue
             }
             let line = String(decoding: bytes, as: UTF8.self)
-            if line.hasPrefix("@@ "), let ranges = hunk(line) {
+            if line.hasPrefix("index "), let pair = line.split(separator: " ").dropFirst().first {
+                let ids = pair.components(separatedBy: "..")
+                if ids.count == 2 {
+                    diff.oldBlob = objectID(ids[0])
+                    diff.newBlob = objectID(ids[1])
+                }
+            } else if line.hasPrefix("@@ "), let ranges = hunk(line) {
                 (old, remainingOld, new, remainingNew) = ranges
                 diff.lines.append(Line(kind: .hunk, text: line))
             } else if line.hasPrefix("Binary files ") {
@@ -67,6 +80,11 @@ public struct GitDiff: Equatable, Sendable {
         }
         diff.markLineEndings()
         return diff
+    }
+
+    static func objectID(_ id: String) -> String? {
+        guard [40, 64].contains(id.utf8.count), id.allSatisfy(\.isHexDigit), id.contains(where: { $0 != "0" }) else { return nil }
+        return id
     }
 
     private static func hunk(_ line: String) -> (Int, Int, Int, Int)? {

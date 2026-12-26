@@ -8,6 +8,7 @@ public struct GitSnapshot: Equatable, Sendable {
     public var refs: [GitRef] = []
     public var remotes: [String] = []
     public var operation: GitOperation?
+    public var replaying: String?
 
     public init() {}
 
@@ -33,6 +34,8 @@ public struct GitRepository: Sendable {
     public let gitDirectory: URL
     public let commonDirectory: URL
     public let isTrusted: Bool
+
+    var writeCheck: GitWriteCheck?
 
     var access: GitClient.Access { isTrusted ? .read : .restricted }
 
@@ -70,6 +73,10 @@ public struct GitRepository: Sendable {
         snapshot.branch = name.isEmpty ? nil : GitRef.short(name)
         snapshot.head = commit.isEmpty ? nil : commit
         snapshot.operation = GitOperation.read(gitDirectory)
+        if snapshot.operation?.kind == .rebase {
+            snapshot.replaying = (try? String(contentsOf: gitDirectory.appendingPathComponent("REBASE_HEAD"), encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         return snapshot
     }
 
@@ -104,6 +111,11 @@ public struct GitRepository: Sendable {
         let id = try await client.run(["rev-parse", "-q", "--verify", "\(text)^{commit}"], in: worktree, access: access, accepts: [0, 1, 128]).line
         guard !id.isEmpty else { return nil }
         return try await log(GitLogQuery(), tips: [id], skip: 0, count: 1).first
+    }
+
+    public func includes(_ commit: String, in tip: String) async throws -> Bool {
+        guard GitDiff.objectID(commit) != nil, GitDiff.objectID(tip) != nil else { return false }
+        return try await client.run(["merge-base", "--is-ancestor", commit, tip], in: worktree, access: access, accepts: [0, 1]).status == 0
     }
 
     public func details(_ commit: String) async throws -> GitCommitDetails? {
@@ -147,22 +159,29 @@ public struct GitRepository: Sendable {
     public enum DiffSource: Hashable, Sendable {
         case commit(String, parent: String?)
         case workingTree
+        /// 候选索引始终与确认时的提交比较，不能跟随外部移动的 HEAD。
+        case candidate(parent: String?)
     }
 
     public static let previewLimit = 1 << 20
 
     public func diff(_ change: GitFileChange, source: DiffSource, limit: Int = previewLimit) async throws -> GitDiff {
-        let format = ["--no-ext-diff", "--no-textconv", "--no-color", "-M", "--submodule=short", "--no-relative", "--unified=3"]
+        let format = ["--no-ext-diff", "--no-textconv", "--no-color", "--full-index", "-M", "--submodule=short", "--no-relative", "--unified=3"]
         let paths = ["--", change.path] + [change.originalPath].compactMap { $0 }
         let arguments: [String]
         var accepts: Set<Int32> = [0]
         switch source {
-        case let .commit(commit, parent):
+        case let .commit(_, parent), let .candidate(parent):
             let base: String
             if let parent { base = parent } else {
                 base = try await client.run(["hash-object", "-t", "tree", "--stdin"], in: worktree, access: access).line
             }
-            arguments = ["diff"] + format + [base, commit] + paths
+            if case let .commit(commit, _) = source {
+                arguments = ["diff"] + format + [base, commit] + paths
+            } else {
+                precondition(isTrusted)
+                arguments = ["diff", "--cached"] + format + [base] + paths
+            }
         case .workingTree:
             precondition(isTrusted)
             switch change.area {
@@ -175,7 +194,16 @@ public struct GitRepository: Sendable {
             }
         }
         let output = try await client.run(arguments, in: worktree, access: access, literalPaths: true, accepts: accepts, limit: limit)
-        return GitDiff.parse(output.data, isTruncated: output.isTruncated)
+        let result = GitDiff.parse(output.data, isTruncated: output.isTruncated, rowLimit: limit <= Self.previewLimit ? 12_000 : 120_000)
+        try Task.checkCancellation()
+        return result
+    }
+
+    /// 按差异中的不可变对象读取。路径改名、删除或索引更新后也不改读工作树。
+    public func reviewBlob(_ id: String) async throws -> Data? {
+        guard GitDiff.objectID(id) != nil else { return nil }
+        let result = try await client.run(["cat-file", "blob", id], in: worktree, access: .restricted, limit: (10 << 20) + 1)
+        return result.isTruncated ? nil : result.data
     }
 
     func count(_ arguments: [String]) async throws -> Int {

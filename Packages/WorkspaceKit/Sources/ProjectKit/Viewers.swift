@@ -10,9 +10,15 @@ enum DiffState {
     case text(CodeContent, summary: String, isTruncated: Bool)
     case message(String)
 
+    var content: CodeContent? {
+        if case let .text(content, _, _) = self { return content }
+        return nil
+    }
+
     static func make(_ diff: GitDiff) async -> DiffState {
+        if Task.isCancelled { return .empty }
         if diff.isBinary { return .message("二进制文件，无法显示差异") }
-        if diff.lines.isEmpty { return .message(diff.isTruncated ? "内容过大，无法显示" : "没有文本差异") }
+        if diff.lines.isEmpty && !diff.isTruncated { return .message("没有文本差异") }
         let content = await Task.detached(priority: .userInitiated) { CodeContent(diff: diff) }.value
         return .text(content, summary: "+\(diff.added) −\(diff.removed)", isTruncated: diff.isTruncated)
     }
@@ -34,12 +40,16 @@ public final class ChangeViewerModel {
     let position = DiffPosition()
     private(set) var state = DiffState.empty
     private(set) var conflict: Conflict?
+    @ObservationIgnored private(set) var fileIdentity: ProjectFiles.Identity?
+    @ObservationIgnored private var loadedHead: String?
+    private(set) var refreshing = false
     @ObservationIgnored private var limit = GitRepository.previewLimit
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored public var onChange: (() -> Void)?
 
     public init(session: ProjectSession) {
         self.session = session
+        session.statusObservers[ObjectIdentifier(self)] = { [weak self] in self?.statusChanged() }
         session.observe(self) { [weak self] directories, recursive in
             guard let self, let change = self.change, change.area != .staged else { return }
             let parent = (self.session.absolutePath(change.path) as NSString).deletingLastPathComponent
@@ -61,9 +71,11 @@ public final class ChangeViewerModel {
             position.reset(line: entry?.line ?? 1, expanded: entry?.expanded ?? false)
             limit = position.expanded ? 64 << 20 : GitRepository.previewLimit
             state = .loading
+            fileIdentity = nil
             conflict = nil
         }
         self.change = change
+        panel?.selectedChange = change.id
         onChange?()
         load()
     }
@@ -77,14 +89,18 @@ public final class ChangeViewerModel {
 
     /// 文件被暂存、提交或还原后跟随到仍然存在的条目。
     func statusChanged() {
-        guard let change, let status = session.status else { return }
-        if let same = status.changes.first(where: { $0.id == change.id }) {
-            if same != change { show(same) }
-        } else if let other = status.changes.first(where: { $0.path == change.path }) {
+        guard let change else { return }
+        let status = session.status
+        if let same = status?.changes.first(where: { $0.id == change.id }) {
+            if same != change || loadedHead != status?.head { show(same) }
+        } else if let other = status?.changes.first(where: { $0.path == change.path }) {
             show(other)
         } else {
             task?.cancel()
             self.change = nil
+            panel?.selectedChange = nil
+            if panel?.section == .changes { panel?.reviewSource = nil }
+            refreshing = false
             conflict = nil
             state = .empty
             onChange?()
@@ -94,22 +110,43 @@ public final class ChangeViewerModel {
     private func load() {
         guard let change, let repository = session.repository, repository.isTrusted else { return }
         task?.cancel()
+        let head = session.status?.head
+        loadedHead = head
+        refreshing = state.content != nil
+        let file = session.absolutePath(change.path)
         task = Task { [limit] in
+            defer { if !Task.isCancelled { refreshing = false } }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && self.change == change && session.repository?.gitDirectory == repository.gitDirectory
+                    && session.status?.head == head && session.status?.changes.contains(change) == true
+            }
+            guard current() else { return }
             do {
                 if change.area == .conflicted {
                     let contents = try await repository.conflict(change, limit: limit)
                     let built = await Task.detached(priority: .userInitiated) { Self.build(contents) }.value
-                    guard !Task.isCancelled else { return }
+                    guard current() else { return }
                     conflict = built
                     return
                 }
-                let state = await DiffState.make(try await repository.diff(change, source: .workingTree, limit: limit))
-                // 取消后到达的结果属于上一个文件。
-                guard !Task.isCancelled else { return }
-                self.state = state
+                let working = change.area == .unstaged || change.area == .untracked
+                let stamp = working ? ProjectFiles.identity(file) : nil
+                let diff = try await repository.diff(change, source: .workingTree, limit: limit)
+                guard current() else { return }
+                let next = await DiffState.make(diff)
+                guard current() else { return }
+                if (working && stamp != ProjectFiles.identity(file)) || !change.matchesIndex(in: diff) {
+                    state = .message("变更在读取时已更新，请重新读取差异")
+                    session.refresh()
+                    return
+                }
+                fileIdentity = stamp
+                if let content = next.content { position.update(content, previous: state.content) }
+                state = next
                 conflict = nil
             } catch {
-                guard !Task.isCancelled else { return }
+                guard current() else { return }
+                conflict = nil
                 state = .message(GitText.describe(error).title)
             }
         }
@@ -253,7 +290,7 @@ public final class FileViewerModel {
         opened(at: opening.line, restoring: entry)
         if let source = markdown {
             task = Task {
-                let outline = await Task.detached(priority: .userInitiated) { source.outlined() }.value
+                let outline = await Self.outline(source)
                 if !Task.isCancelled { markdown = outline }
             }
         }
@@ -352,6 +389,11 @@ public final class FileViewerModel {
         load(force: true)
     }
 
+    private nonisolated static func outline(_ source: MarkdownSource) async -> MarkdownSource {
+        let work = Task.detached(priority: .userInitiated) { source.outlined() }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
     private func load(force: Bool) {
         let latest = Self.stamp(path)
         guard force || latest != stamp else { return }
@@ -375,8 +417,18 @@ public final class FileViewerModel {
                 self.state = state
                 opened()
             }
-            if let source = markdown { markdown = await Task.detached(priority: .userInitiated) { source.outlined() }.value }
+            if let source = markdown { markdown = await Self.outline(source) }
             guard !Task.isCancelled else { return }
+            if let old = self.markdown, let markdown, !isFirst, !needsPosition {
+                let original = currentLine
+                let work = Task.detached(priority: .userInitiated) { markdown.relocatedLine(original, from: old) }
+                let moved = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+                guard !Task.isCancelled else { return }
+                if original == currentLine && moved != currentLine {
+                    scrolled(Double(moved))
+                    restorePosition()
+                }
+            }
             self.markdown = markdown
             if !isFirst { self.state = state; opened() }
             followAnchor()
@@ -398,7 +450,7 @@ public final class FileViewerModel {
         }
     }
 
-    nonisolated static func read(_ path: String, restricted: Bool) -> FileText {
+    nonisolated static func read(_ path: String, restricted: Bool, limit: Int = FileViewerModel.limit) -> FileText {
         // 管道和设备文件会让读取一直等待。
         var info = stat()
         let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (restricted ? O_NOFOLLOW_ANY : 0))
@@ -448,6 +500,7 @@ public final class GitLogModel {
     @ObservationIgnored private var loadedQuery: GitLogQuery?
     @ObservationIgnored private var graph = GitGraph()
     @ObservationIgnored private var located: String?
+    @ObservationIgnored private var filteredSelection: (id: String, parent: String?, file: GitFileChange.ID?, line: Int, expanded: Bool)?
     @ObservationIgnored private var skip = 0
     @ObservationIgnored private var logTask: Task<Void, Never>?
     @ObservationIgnored private var detailTask: Task<Void, Never>?
@@ -478,6 +531,7 @@ public final class GitLogModel {
         self.tips = tips
         loadedQuery = query
         logTask?.cancel()
+        isLoading = true
         logTask = Task { [query] in
             if delay > .zero { try? await Task.sleep(for: delay) }
             guard !Task.isCancelled else { return }
@@ -491,13 +545,19 @@ public final class GitLogModel {
     }
 
     private func fetch(_ query: GitLogQuery, count: Int, replacing: Bool) async {
-        guard let repository = session.repository else { return }
+        guard let repository = session.repository else { isLoading = false; return }
         isLoading = true
         do {
             var commits = try await repository.log(query, tips: tips, skip: replacing ? 0 : skip, count: count)
             let received = commits.count
             var found: GitCommit?
-            if replacing, !query.text.isEmpty { found = try await repository.commit(matching: query.text) }
+            if replacing, !query.text.isEmpty, let exact = try await repository.commit(matching: query.text) {
+                let authorMatches = query.author.isEmpty || "\(exact.author) <\(exact.email)>".localizedCaseInsensitiveContains(query.author)
+                if authorMatches {
+                    if query.scope == .all { found = exact }
+                    else if let tip = tips.first, try await repository.includes(exact.id, in: tip) { found = exact }
+                }
+            }
             try Task.checkCancellation()
             if replacing {
                 graph = GitGraph()
@@ -510,7 +570,16 @@ public final class GitLogModel {
             hasMore = received == count
             problem = nil
             isLoading = false
-            if let selection, !rows.contains(where: { $0.id == selection }) { clearSelection() }
+            if let selection, !rows.contains(where: { $0.id == selection }) {
+                filteredSelection = (selection, parent, file?.id, position.line, position.expanded)
+                clearSelection()
+            } else if selection == nil, let saved = filteredSelection,
+                      let row = rows.first(where: { $0.id == saved.id }) {
+                selection = saved.id
+                filteredSelection = nil
+                position.reset(line: saved.line, expanded: saved.expanded)
+                loadFiles(row.commit, parent: saved.parent, restoring: saved.file)
+            }
         } catch {
             // 已取消时由取代它的请求维护载入状态。
             guard !Task.isCancelled else { return }
@@ -520,6 +589,7 @@ public final class GitLogModel {
     }
 
     private func clearSelection() {
+        if panel?.section == .log { panel?.reviewSource = nil }
         detailTask?.cancel()
         diffTask?.cancel()
         selection = nil
@@ -533,6 +603,7 @@ public final class GitLogModel {
 
     func select(_ commit: String?) {
         guard commit != selection else { return }
+        filteredSelection = nil
         guard let commit, let row = rows.first(where: { $0.id == commit }) else { return clearSelection() }
         clearSelection()
         selection = commit
@@ -542,6 +613,7 @@ public final class GitLogModel {
 
     func compare(with parent: String) {
         guard let commit = details?.commit, commit.parents.contains(parent), parent != self.parent else { return }
+        panel?.reviewSource = nil
         diffTask?.cancel()
         position.reset()
         files = []
@@ -551,7 +623,7 @@ public final class GitLogModel {
         panel?.recordLog(visit: true)
     }
 
-    private func loadFiles(_ commit: GitCommit, parent: String?) {
+    private func loadFiles(_ commit: GitCommit, parent: String?, restoring id: GitFileChange.ID? = nil) {
         guard let repository = session.repository else { return }
         self.parent = parent
         detailTask?.cancel()
@@ -561,8 +633,12 @@ public final class GitLogModel {
                 async let files = repository.files(of: commit.id, parent: parent)
                 let result = (try await details, try await files)
                 guard !Task.isCancelled else { return }
+                guard self.selection == commit.id, self.parent == parent, session.repository?.gitDirectory == repository.gitDirectory else { return }
                 self.details = result.0
                 self.files = result.1
+                if let id, let restored = result.1.first(where: { $0.id == id }) {
+                    loadDiff(restored, limit: position.expanded ? 64 << 20 : GitRepository.previewLimit)
+                }
             } catch {
                 if !Task.isCancelled { problem = GitText.describe(error).title }
             }
@@ -571,13 +647,17 @@ public final class GitLogModel {
 
     func select(_ file: GitFileChange?, limit: Int = GitRepository.previewLimit) {
         let changed = self.file?.id != file?.id
-        if changed { position.reset() }
+        if changed {
+            panel?.reviewSource = nil
+            position.reset()
+        }
         position.expanded = limit > GitRepository.previewLimit
         loadDiff(file, limit: limit)
         panel?.recordLog(visit: changed && file != nil)
     }
 
     func restore(_ details: GitCommitDetails, parent: String?, files: [GitFileChange], file: GitFileChange?, entry: ReadingHistory.Entry) {
+        filteredSelection = nil
         clearSelection()
         if !rows.contains(where: { $0.id == details.commit.id }) {
             // 被当前筛选条件排除或已翻出列表时，使用现有的提交编号定位。
@@ -601,7 +681,10 @@ public final class GitLogModel {
         diffTask = Task { [parent] in
             do {
                 let state = await DiffState.make(try await repository.diff(file, source: .commit(commit, parent: parent), limit: limit))
-                if !Task.isCancelled { diff = state }
+                guard !Task.isCancelled, self.selection == commit, self.parent == parent, self.file == file,
+                      session.repository?.gitDirectory == repository.gitDirectory else { return }
+                if let content = state.content { position.update(content, previous: diff.content) }
+                diff = state
             } catch {
                 if !Task.isCancelled { diff = .message(GitText.describe(error).title) }
             }

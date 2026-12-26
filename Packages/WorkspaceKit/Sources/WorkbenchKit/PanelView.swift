@@ -6,7 +6,30 @@ final class PanelView: NSView {
     let panelID: UUID
     private(set) var content: any PanelContent
     var onClose: (() -> Void)?
-    let header = PanelHeader()
+    // 单面板由窗口接管标题，首次分屏或改用横排时再装配局部控件。
+    var configureHeader: ((PanelHeader) -> Void)?
+    private var localHeader: PanelHeader?
+    var header: PanelHeader {
+        if let localHeader { return localHeader }
+        let view = PanelHeader()
+        localHeader = view
+        view.panelID = panelID
+        view.closeButton.target = self
+        view.closeButton.action = #selector(closePanel)
+        view.isHidden = integratedHeader
+        configureHeader?(view)
+        configureHeader = nil
+        addSubview(view)
+        view.update(content)
+        return view
+    }
+    var integratedHeader = false {
+        didSet {
+            guard integratedHeader != oldValue else { return }
+            localHeader?.isHidden = integratedHeader
+            needsLayout = true
+        }
+    }
     private var isHighlighted = false { didSet { if isHighlighted != oldValue { needsDisplay = true } } }
 
     init(panelID: UUID, content: any PanelContent) {
@@ -17,11 +40,7 @@ final class PanelView: NSView {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshContrast),
                                                          name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         clipsToBounds = true
-        header.panelID = panelID
-        header.closeButton.target = self
-        header.closeButton.action = #selector(closePanel)
-        [content.view, header].forEach(addSubview)
-        refresh()
+        addSubview(content.view)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -30,7 +49,7 @@ final class PanelView: NSView {
     func replaceContent(_ content: any PanelContent) {
         if self.content.view.superview === self { self.content.view.removeFromSuperview() }
         self.content = content
-        addSubview(content.view, positioned: .below, relativeTo: header)
+        addSubview(content.view, positioned: .below, relativeTo: localHeader)
         needsLayout = true
         refresh()
     }
@@ -41,8 +60,9 @@ final class PanelView: NSView {
 
     override func layout() {
         super.layout()
-        header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: PanelHeader.height)
-        content.view.frame = NSRect(x: 1, y: PanelHeader.height, width: max(0, bounds.width - 2), height: max(0, bounds.height - PanelHeader.height - 1))
+        if !integratedHeader { header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: PanelHeader.height) }
+        let top: CGFloat = integratedHeader ? 1 : PanelHeader.height
+        content.view.frame = NSRect(x: 1, y: top, width: max(0, bounds.width - 2), height: max(0, bounds.height - top - 1))
     }
 
     @objc private func refreshContrast() { needsDisplay = true }
@@ -66,12 +86,12 @@ final class PanelView: NSView {
         needsDisplay = true
     }
 
-    func refresh() { header.update(content) }
+    func refresh() { localHeader?.update(content) }
 
     /// `isAlone` 表示同时只显示这一个窗口，无需标出焦点。
     func update(isFocused: Bool, isZoomed: Bool, isAlone: Bool, hiddenCount: Int = 0) {
         isHighlighted = isFocused && !isAlone
-        header.update(isFocused: isFocused, isZoomed: isZoomed, hiddenCount: hiddenCount)
+        localHeader?.update(isFocused: isFocused, isZoomed: isZoomed, hiddenCount: hiddenCount)
     }
 
     @objc private func closePanel() { onClose?() }

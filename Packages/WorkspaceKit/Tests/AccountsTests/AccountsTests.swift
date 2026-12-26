@@ -346,6 +346,38 @@ private func withPaths<Result>(isolation: isolated (any Actor)? = #isolation, _ 
         }
     }
 
+    @Test func refreshDoesNotMoveTheSelectedAccountUntilExplicitSort() async throws {
+        try await withPaths { paths in
+            let clock = Clock(), model = makeModel(paths, FakeProvider(.openAI, clock: clock), clock)
+            try await loaded(model)
+            let now = Date()
+            var a = state(snapshot(used: 12, at: now))
+            let b = state(snapshot(used: 51, at: now))
+            model.apply([b, a])
+            model.setOrder(.remainingFiveHours)
+            let first = try #require(model.sections.first?.rows.first)
+            #expect(first.id == a.id)
+            first.showsTrend = true
+            a.status = .refreshing
+            model.apply([b, a])
+            #expect(!first.showsProgress)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !first.showsProgress, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(first.showsProgress)
+            a.status = .ready
+            a.snapshot = snapshot(used: 99, at: now)
+            model.apply([b, a])
+            #expect(!first.showsProgress && model.sections[0].rows[0] === first && first.showsTrend)
+            #expect(first.state.snapshot?.sharedWindows.first?.remainingPercent == 1)
+            a.status = .failed(.network)
+            a.lastAttempt = now + 600
+            model.apply([b, a])
+            #expect(model.sections[0].rows[0] === first && first.state.snapshot?.sampledAt == now)
+            model.setOrder(.remainingFiveHours)
+            #expect(model.sections[0].rows[0].id == b.id && model.sections[0].rows[1] === first)
+        }
+    }
+
     @Test func scheduleRunsOnlyWhileVisibleAndMergesTriggers() async throws {
         try await withPaths { paths in
             let clock = Clock(), provider = FakeProvider(.openAI, clock: clock), model = makeModel(paths, provider, clock)

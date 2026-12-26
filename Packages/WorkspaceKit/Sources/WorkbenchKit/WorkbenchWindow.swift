@@ -29,10 +29,12 @@ struct ShiftGesture {
 }
 
 /// 在事件分发前得知鼠标按在哪个面板上。内容中的按钮和勾选框不会成为第一响应者，仅靠焦点变化无法判断。
-private final class ClickTrackingWindow: NSWindow {
+final class ClickTrackingWindow: NSWindow {
+    var dismissNavigation: (() -> Bool)?
     var onMouseDown: ((NSView) -> Void)?
     var searchOwner: (() -> UUID?)?
     var onDoubleShift: (() -> Void)?
+    var mouseButtonDown: () -> Bool = { NSEvent.pressedMouseButtons != 0 }
     var gesture = ShiftGesture()
     private var owner: UUID?
 
@@ -41,13 +43,23 @@ private final class ClickTrackingWindow: NSWindow {
         return super.performKeyEquivalent(with: event)
     }
 
+    @discardableResult
+    func trackMouseDown(_ event: NSEvent) -> NSView? {
+        guard event.type == .leftMouseDown || event.type == .rightMouseDown,
+              let frame = contentView?.superview,
+              let hit = frame.hitTest(frame.convert(event.locationInWindow, from: nil)) else { return nil }
+        onMouseDown?(hit)
+        return hit
+    }
+
     override func sendEvent(_ event: NSEvent) {
-        if [.leftMouseDown, .rightMouseDown].contains(event.type), let frame = contentView?.superview,
-           let view = frame.hitTest(frame.convert(event.locationInWindow, from: nil)) { onMouseDown?(view) }
+        if event.type == .keyDown, event.keyCode == 53, (firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+           dismissNavigation?() == true { return }
+        trackMouseDown(event)
         var trigger = false
         if event.type == .flagsChanged, let id = searchOwner?(), attachedSheet == nil,
            (firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
-           NSEvent.pressedMouseButtons == 0 {
+           !mouseButtonDown() {
             if owner != id { gesture = ShiftGesture(); owner = id }
             trigger = gesture.observe(event)
         } else if event.type != .mouseMoved { gesture = ShiftGesture() }
@@ -63,7 +75,8 @@ private final class ClickTrackingWindow: NSWindow {
 final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     let layoutID: UUID
     let tiles: TileView
-    let tabs: TabBar
+    let bar: WindowBar
+    let surface: WorkbenchSurface
     private unowned let workbench: WorkbenchController
     private var observation: NSKeyValueObservation?
     /// 布局变化正在调整视图层级，此时的焦点变化不代表用户操作。
@@ -73,19 +86,22 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
         layoutID = layout.id
         self.workbench = workbench
         tiles = TileView(workbench: workbench, empty: empty)
-        tabs = TabBar(window: layout.id, workbench: workbench)
+        bar = WindowBar(id: layout.id, desk: workbench)
+        surface = WorkbenchSurface(desk: workbench, id: layout.id, tiles: tiles)
         let window = ClickTrackingWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
                                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                          backing: .buffered, defer: true)
+        // 离屏窗口只处理合成输入，不读桌面当前的鼠标按键。
+        if !workbench.showsWindows { window.mouseButtonDown = { false } }
         let content = NSView()
         let backdrop = TabStripBackdrop()
         content.addSubview(backdrop)
-        content.addSubview(tiles)
+        content.addSubview(surface)
         window.contentView = content
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        window.toolbarStyle = .unifiedCompact
+        window.toolbarStyle = workbench.horizontalTabs ? .unifiedCompact : .unified
         // 名称已显示在标签中，窗口标题只用于“窗口”菜单和辅助功能。
         window.titleVisibility = .hidden
         // 标签栏底色由 `TabStripBackdrop` 绘制，当前标签与下方内容连成一片。
@@ -103,21 +119,33 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
         window.toolbar = toolbar
         window.delegate = self
         // 内容铺满整个窗口，标题栏和工具栏会盖住顶部，因此以系统给出的可用范围为上边界。
-        tiles.translatesAutoresizingMaskIntoConstraints = false
+        surface.translatesAutoresizingMaskIntoConstraints = false
         backdrop.translatesAutoresizingMaskIntoConstraints = false
         let top = (window.contentLayoutGuide as? NSLayoutGuide)?.topAnchor ?? content.topAnchor
         NSLayoutConstraint.activate([
-            tiles.topAnchor.constraint(equalTo: top), tiles.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            tiles.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            tiles.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            surface.topAnchor.constraint(equalTo: top), surface.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            surface.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            surface.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             backdrop.topAnchor.constraint(equalTo: content.topAnchor), backdrop.bottomAnchor.constraint(equalTo: top),
             backdrop.leadingAnchor.constraint(equalTo: content.leadingAnchor), backdrop.trailingAnchor.constraint(equalTo: content.trailingAnchor),
         ])
-        tiles.onPlacementChange = { [weak tabs] in tabs?.showPlacement($0) }
+        surface.onSidebarActionChange = { [weak bar] label in
+            bar?.sidebar.toolTip = label
+            bar?.sidebar.setAccessibilityLabel(label)
+        }
+        tiles.onPlacementChange = { [weak bar] in bar?.showPlacement($0) }
+        window.dismissNavigation = { [weak surface, weak bar] in
+            if bar?.tabs.cancelDrag() == true { return true }
+            guard let surface, surface.overlay else { return false }
+            surface.showOverlay(false)
+            return true
+        }
         window.onMouseDown = { [weak self] in
-            guard let self, let id = Self.panel(containing: $0) else { return }
-            self.workbench.focusChanged(id)
-            self.workbench.content(id)?.focusEntered($0, byClick: true)
+            guard let self else { return }
+            if surface.overlay && !$0.isDescendant(of: surface.sidebar) && !$0.isDescendant(of: bar.sidebar) { surface.showOverlay(false) }
+            let panel = Self.panel(containing: $0)
+            self.workbench.mouseDown(in: layoutID, panel: panel)
+            if let panel { workbench.content(panel)?.focusEntered($0, byClick: true) }
         }
         window.searchOwner = { [weak self, weak window, weak workbench] in
             guard let self, let window, let workbench, workbench.focusedWindow == self.layoutID,
@@ -135,7 +163,19 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
     func render(_ layout: WindowLayout, panelView: (UUID) -> PanelView?) {
         guard let window else { return }
         let tab = layout.active
+        let style: NSWindow.ToolbarStyle = workbench.horizontalTabs ? .unifiedCompact : .unified
+        if window.toolbarStyle != style { window.toolbarStyle = style }
         isRendering = true
+        let local = !workbench.horizontalTabs && window.toolbar?.isVisible == true
+        let integrated = local && tab.visible?.panels.count == 1
+        for panel in tab.panels {
+            guard let view = panelView(panel.id) else { continue }
+            view.integratedHeader = integrated
+            if !integrated && view.header.localOnly != local {
+                view.header.localOnly = local
+                view.refresh()
+            }
+        }
         tiles.show(tab, views: Dictionary(uniqueKeysWithValues: layout.panels.compactMap { panel in panelView(panel.id).map { (panel.id, $0) } }))
         for panel in tab.panels { panelView(panel.id)?.update(isFocused: panel.id == tab.focused, isZoomed: panel.id == tab.zoomed, isAlone: tab.visible?.panels.count == 1, hiddenCount: tab.zoomed == panel.id ? tab.panels.count - 1 : 0) }
         window.contentMinSize = minimumSize(tab, in: window)
@@ -155,8 +195,10 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
     }
 
     func renderTitles(_ layout: WindowLayout) {
-        window?.title = workbench.title(ofWindow: layout)
-        tabs.show(layout.tabs.map { workbench.tabItem($0, isActive: $0.id == layout.activeTab) }, canAddPanel: layout.active.root != nil)
+        let title = workbench.title(ofWindow: layout)
+        if window?.title != title { window?.title = title }
+        bar.show(layout)
+        surface.refresh(layout)
     }
 
     private func minimumSize(_ tab: TabLayout, in window: NSWindow) -> NSSize {
@@ -182,7 +224,10 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
         workbench.content(id)?.focusEntered(responder, byClick: false)
     }
 
-    func windowDidResignKey(_ notification: Notification) { (window as? ClickTrackingWindow)?.gesture = ShiftGesture() }
+    func windowDidResignKey(_ notification: Notification) {
+        (window as? ClickTrackingWindow)?.gesture = ShiftGesture()
+        bar.tabs.cancelDrag()
+    }
     func windowDidBecomeKey(_ notification: Notification) { workbench.windowBecameKey(layoutID) }
     func windowDidEndLiveResize(_ notification: Notification) { reportFrame() }
     func windowDidMove(_ notification: Notification) { reportFrame() }
@@ -203,7 +248,7 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
         guard identifier == Self.tabsItem else { return nil }
         let item = NSToolbarItem(itemIdentifier: identifier)
         item.label = "标签页"
-        item.view = tabs
+        item.view = bar
         // 标签自带底色，不需要系统再加一层按钮外框。
         item.isBordered = false
         item.visibilityPriority = .user

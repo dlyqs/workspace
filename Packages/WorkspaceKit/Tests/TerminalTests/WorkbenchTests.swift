@@ -30,6 +30,18 @@ import WorkspaceCore
         return view as? PanelView
     }
 
+    @Test func longConfirmationKeepsAllTargetsAboveTheButtons() throws {
+        let title = "关闭“" + String(repeating: "合成项目名称", count: 20) + "”？"
+        let detail = (1...40).map { "测试面板 \($0)" }.joined(separator: "\n")
+        let alert = NSAlert.confirming(title, detail: detail, action: "关闭")
+        let scroll = try #require(alert.accessoryView as? NSScrollView)
+        let text = try #require(scroll.documentView as? NSTextView)
+        #expect(text.string == title + "\n" + detail && !text.isEditable)
+        #expect(scroll.hasVerticalScroller && scroll.frame.height <= 150)
+        #expect(alert.buttons.map(\.title) == ["取消", "关闭"] && alert.buttons[1].hasDestructiveAction)
+        #expect(alert.buttons[1].keyEquivalent.isEmpty)
+    }
+
     @Test func panelsKeepProcessesThroughSplitsMovesAndZoom() async throws {
         let (controller, store, root) = make()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -219,7 +231,9 @@ import WorkspaceCore
 
     private func make(_ store: LayoutStore? = nil) -> (WorkbenchController, LayoutStore) {
         let store = store ?? LayoutStore(url: root.appendingPathComponent("layout-v2.json"))
-        let controller = WorkbenchController(store: store, showsWindows: false, makeContent: { Stub($0.kind) })
+        let preferences = UserDefaults(suiteName: root.lastPathComponent)!
+        preferences.set(true, forKey: "window.tabs.horizontal")
+        let controller = WorkbenchController(store: store, showsWindows: false, preferences: preferences, makeContent: { Stub($0.kind) })
         controller.describe = { if case let .terminal(name) = $0 { "未创建 \(name ?? "")" } else { "" } }
         return (controller, store)
     }
@@ -246,7 +260,10 @@ import WorkspaceCore
     }
 
     @Test func tabsShowNamesMarksAndSurviveRestart() async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let (controller, store) = make()
         controller.restore()
         let window = controller.layout.windows[0].id, first = controller.layout.windows[0].activeTab
@@ -284,7 +301,10 @@ import WorkspaceCore
     }
 
     @Test func tabBarFillsTheToolbarAndReordersByDragging() async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let (controller, _) = make()
         controller.restore()
         for name in ["乙", "丙"] { controller.newTab(nil); controller.open(.terminal(directory: name)) }
@@ -295,9 +315,31 @@ import WorkspaceCore
         let frame = wide.convert(wide.bounds, to: nil)
         #expect(frame.minY >= window.contentLayoutRect.maxY - 0.5, "标签栏位于工具栏内")
         let ids = controller.layout.windows[0].tabs.map(\.id)
-        wide.reorder(ids[2], x: 150)
-        #expect(controller.layout.windows[0].tabs.map(\.id) == ids, "未越过中线")
-        wide.reorder(ids[2], x: 20)
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, y: CGFloat = 20) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: wide.convert(NSPoint(x: x, y: y), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        let last = try #require(wide.accessibilityChildren()?[2] as? NSView)
+        let history = controller.recentPanels
+        for cancel in [false, true] {
+            last.mouseDown(with: try mouse(.leftMouseDown, 460))
+            last.mouseDragged(with: try mouse(.leftMouseDragged, 20))
+            #expect(controller.layout.windows[0].tabs.map(\.id) == ids)
+            if cancel {
+                let escape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                    windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+                window.sendEvent(escape)
+            }
+            last.mouseUp(with: try mouse(.leftMouseUp, 20, y: cancel ? 20 : -60))
+            #expect(controller.layout.windows[0].tabs.map(\.id) == ids && controller.recentPanels == history)
+        }
+        last.mouseDown(with: try mouse(.leftMouseDown, 460))
+        last.mouseDragged(with: try mouse(.leftMouseDragged, 150))
+        last.mouseUp(with: try mouse(.leftMouseUp, 150))
+        #expect(controller.layout.windows[0].tabs.map(\.id) == [ids[0], ids[2], ids[1]], "只越过中间项")
+        last.mouseDown(with: try mouse(.leftMouseDown, 260))
+        last.mouseDragged(with: try mouse(.leftMouseDragged, 20))
+        last.mouseUp(with: try mouse(.leftMouseUp, 20))
         #expect(controller.layout.windows[0].tabs.map(\.id) == [ids[2], ids[0], ids[1]])
         // 当前标签贴住内容区，标签和两个按钮都能点到。
         #expect(abs(frame.minY - window.contentLayoutRect.maxY) < 1, "\(frame) \(window.contentLayoutRect)")
@@ -309,10 +351,6 @@ import WorkspaceCore
         let tab = try #require(wide.accessibilityChildren()?.first as? NSView)
         #expect(tab.convert(tab.bounds, to: wide).maxY == wide.bounds.maxY && hit(NSPoint(x: 60, y: wide.bounds.maxY - 2)) === tab)
         // 拖动时标签跟随指针，松开后回到自己的位置。
-        func mouse(_ type: NSEvent.EventType, _ x: CGFloat) throws -> NSEvent {
-            try #require(NSEvent.mouseEvent(with: type, location: wide.convert(NSPoint(x: x, y: 20), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-        }
         let home = tab.frame
         tab.mouseDown(with: try mouse(.leftMouseDown, 60))
         tab.mouseDragged(with: try mouse(.leftMouseDragged, 100))
@@ -333,7 +371,10 @@ import WorkspaceCore
     }
 
     @Test func renamingInPlaceReturnsFocus() async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let (controller, _) = make()
         controller.restore()
         let window = try window(controller), tab = controller.layout.windows[0].activeTab, bar = try await bar(controller)
@@ -352,7 +393,10 @@ import WorkspaceCore
     }
 
     @Test func draggingAcrossTabsAndCancelling() async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let (controller, _) = make()
         controller.restore()
         let first = try #require(controller.focusedPanel), home = controller.layout.windows[0].activeTab
@@ -389,7 +433,10 @@ import WorkspaceCore
     }
 
     @Test func tabsWithoutRoomOpenAndEmptyTabsClose() async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let (controller, _) = make()
         controller.makeEmptyTab = { NSTextField(labelWithString: "空") }
         controller.restore()
@@ -407,9 +454,14 @@ import WorkspaceCore
 
     /// 图标按钮必须有名称，旁白才能读出。
     @Test func controlsHaveNames() async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let store = LayoutStore(url: root.appendingPathComponent("layout-v2.json"))
-        let controller = WorkbenchController(store: store, showsWindows: false, makeContent: { HeaderStub(name: "项目", kind: $0.kind) })
+        let preferences = UserDefaults(suiteName: root.lastPathComponent)!
+        preferences.set(true, forKey: "window.tabs.horizontal")
+        let controller = WorkbenchController(store: store, showsWindows: false, preferences: preferences, makeContent: { HeaderStub(name: "项目", kind: $0.kind) })
         controller.restore()
         let bar = try await bar(controller), frame = try window(controller).contentView?.superview
         let buttons = all(NSButton.self, in: frame).filter { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }
@@ -426,7 +478,10 @@ import WorkspaceCore
     /// 离屏绘制整个窗口。设置 WORKSPACE_RENDER_DIR 可导出图片检查。
     @Test(arguments: [NSAppearance.Name.aqua, .darkAqua])
     func windowLaysOut(appearance: NSAppearance.Name) async throws {
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
         let store = LayoutStore(url: root.appendingPathComponent("layout-v2.json"))
         let controller = WorkbenchController(store: store, showsWindows: false, makeContent: { HeaderStub(name: "项目", kind: $0.kind) })
         controller.restore()
@@ -549,5 +604,178 @@ import WorkspaceCore
         panel.refresh()
         #expect(header.segments.isHidden && header.viewsButton.isHidden)
         checkContext(900)
+    }
+}
+
+extension WorkbenchTabs {
+    /// 在离屏的真实 NSWindow 内命中内容。测试接收者只接受独立粘贴板。
+    private final class InputProbe: NSView {
+        var clicked: (() -> Void)?
+        var text: String?
+        override var acceptsFirstResponder: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { clicked?() }
+        @objc func paste(_ sender: Any?) { text = (sender as? NSPasteboard)?.string(forType: .string) }
+    }
+
+    private final class Recipient: PanelContent {
+        let probe = InputProbe()
+        var view: NSView { probe }
+        var title: String
+        var restorableKind: PanelDescriptor.Kind
+        var onChange: (() -> Void)?
+        init(_ panel: PanelDescriptor) {
+            title = panel.id.uuidString
+            restorableKind = panel.kind
+        }
+    }
+
+    @Test func localHeaderIsCreatedOnlyWhenNeeded() async throws {
+        let name = "WorkspaceTests.\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: name))
+        defer {
+            preferences.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let desk = WorkbenchController(store: LayoutStore(url: root.appendingPathComponent("layout-v2.json")),
+                                       showsWindows: false, preferences: preferences, makeContent: { Recipient($0) })
+        desk.restore()
+        let window = try window(desk)
+        let id = try #require(desk.focusedPanel)
+        let source = try #require(desk.content(id) as? Recipient)
+        let panel = try #require(source.view.superview as? PanelView)
+        window.layoutIfNeeded()
+        #expect(panel.integratedHeader && !panel.subviews.contains { $0 is PanelHeader })
+        source.title = "改名后"
+        source.onChange?()
+        #expect(window.title == source.title && window.firstResponder === source.view)
+        desk.toggleHorizontalTabs(nil)
+        window.layoutIfNeeded()
+        let header = try #require(panel.subviews.compactMap { $0 as? PanelHeader }.first)
+        #expect(!header.isHidden && header.panelID == id && header.accessibilityLabel()?.contains(source.title) == true)
+        #expect(header.makeMenu?().numberOfItems ?? 0 > 0)
+        desk.toggleHorizontalTabs(nil)
+        #expect(header.isHidden)
+        desk.split(.right)
+        window.layoutIfNeeded()
+        #expect(!header.isHidden && header === panel.header && source.view.superview === panel)
+        await desk.shutdown()
+    }
+
+    @Test func clickAndPasteReachOneActivePaneAcrossWindows() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let desk = WorkbenchController(store: LayoutStore(url: root.appendingPathComponent("layout-v2.json")),
+                                       showsWindows: false, makeContent: { Recipient($0) })
+        desk.restore()
+        let main = try #require(desk.focusedWindow)
+        let host = try window(desk)
+        let window = try #require(host as? ClickTrackingWindow)
+        desk.split(.right)
+        desk.split(.bottom)
+        desk.focus(toward: .left)
+        desk.split(.bottom)
+        let peers = try #require(desk.layout.window(main)?.panels.map(\.id))
+        try #require(peers.count == 4)
+        let other = desk.openWindow(.accounts)
+        let otherWindow = try #require(desk.focusedWindow)
+        let outside = try #require(desk.window(otherWindow))
+        window.layoutIfNeeded()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let receivers = try desk.layout.panels.map { try #require(desk.content($0.id) as? Recipient) }
+        let header = try #require(window.toolbar?.items.first?.view as? WindowBar)
+        for (number, id) in peers.enumerated() {
+            let target = try #require(desk.content(id) as? Recipient)
+            let probe = target.probe
+            var hits = 0
+            probe.clicked = {
+                hits += 1
+                #expect(desk.focusedPanel == id && desk.focusedWindow == main)
+                #expect(window.firstResponder === probe && header.header.panelID == id && window.title == target.title)
+            }
+            let point = probe.convert(NSPoint(x: 32, y: 40), to: nil)
+            let event = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 1,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            // 不可见窗口的 AppKit 不下发鼠标事件。经过生产命中路径后，用同一坐标复核再交给控件。
+            let hit = try #require(window.trackMouseDown(event))
+            window.layoutIfNeeded()
+            let frame = try #require(window.contentView?.superview)
+            try #require(hit === probe && frame.hitTest(frame.convert(point, from: nil)) === hit)
+            hit.mouseDown(with: event)
+            probe.clicked = nil
+            #expect(hits == 1 && desk.focusedPanel == id)
+            #expect(desk.layout.window(main)?.active.visible?.panels.map(\.id) == peers)
+            #expect(outside.firstResponder === desk.content(other)?.view)
+            board.clearContents()
+            let payload = "测试片段 \(number)"
+            try #require(board.setString(payload, forType: .string))
+            #expect(window.firstResponder?.tryToPerform(#selector(NSText.paste(_:)), with: board) == true)
+            #expect(probe.text == payload && receivers.filter { $0.probe.text == payload }.count == 1)
+        }
+        let moving = try #require(peers.last)
+        let tiles = try #require(desk.surface(main)?.tiles)
+        let target = try #require(desk.content(peers[0])?.view.superview)
+        let point = NSPoint(x: target.frame.maxX - 25, y: target.frame.midY)
+        try #require(tiles.showDrop(of: moving, at: point))
+        let preview = try #require(tiles.previewFrame)
+        try #require(desk.move(moving, to: .edge(target: peers[0], edge: .right)))
+        #expect(desk.content(moving)?.view.superview?.frame == preview)
+        #expect(!tiles.showDrop(of: moving, at: NSPoint(x: -10, y: 0)) && tiles.previewFrame == nil)
+        try #require(desk.move(moving, to: .swap(target: other)))
+        #expect(outside.firstResponder === desk.content(moving)?.view)
+        #expect(window.firstResponder === desk.content(other)?.view)
+        #expect(desk.recentPanels.count == Set(desk.recentPanels).count)
+        await desk.shutdown()
+    }
+
+    @Test func hoverOnAnUnloadedTabDoesNotCreateOrSaveASession() async throws {
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: root.lastPathComponent)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let (desk, store) = make()
+        let cold = PanelDescriptor(kind: .terminal(directory: "冷启动"))
+        let warm = PanelDescriptor(kind: .terminal(directory: "运行中"))
+        var layout = WorkspaceLayout()
+        let windowID = layout.openWindow(cold)
+        let target = layout.windows[0].activeTab
+        let added = layout.addTab(warm, in: windowID)
+        let home = try #require(added)
+        try store.save(layout)
+        desk.toggleHorizontalTabs(nil)
+        desk.restore()
+        let window = try window(desk), surface = try #require(desk.surface(windowID))
+        let previous = window.firstResponder, history = desk.recentPanels
+        for width in [1280, 640] {
+            window.setContentSize(NSSize(width: width, height: 700))
+            window.layoutIfNeeded()
+            let point = CGPoint(x: 54, y: 60), now = ContinuousClock.now
+            desk.dragChanged(isActive: true, succeeded: false)
+            if !surface.pinned {
+                let toolbar = try #require(window.toolbar?.items.first?.view as? WindowBar)
+                let button = NSPoint(x: toolbar.sidebar.frame.midX, y: toolbar.sidebar.frame.midY)
+                toolbar.hover(at: button, now: now)
+                #expect(!surface.overlay)
+                toolbar.hover(at: button, now: now + .milliseconds(600))
+                #expect(surface.overlay)
+            }
+            let sidebar = surface.sidebar
+            try #require(!sidebar.isHidden)
+            sidebar.hover(at: point, now: now)
+            #expect(desk.layout.window(windowID)?.activeTab == home)
+            sidebar.hover(at: point, now: now + .milliseconds(600))
+            window.layoutIfNeeded()
+            try #require(desk.layout.window(windowID)?.activeTab == target)
+            #expect(desk.content(cold.id) == nil && desk.recentPanels == history)
+            if width == 640 { try await Task.sleep(for: .milliseconds(550)) }
+            #expect(store.load()?.window(windowID)?.activeTab == home)
+            desk.dragChanged(isActive: false, succeeded: false)
+            window.layoutIfNeeded()
+            #expect(desk.layout.window(windowID)?.activeTab == home && window.firstResponder === previous)
+            #expect(desk.content(cold.id) == nil && desk.recentPanels == history)
+        }
+        desk.activateTab(target)
+        #expect(desk.content(cold.id) != nil && desk.previousPanelID == warm.id)
+        await desk.shutdown()
     }
 }

@@ -54,6 +54,10 @@ func milliseconds(since start: ContinuousClock.Instant) -> Double { (ContinuousC
             switches.append(milliseconds(since: begin))
             preview.close()
         }
+        for (metric, samples) in [("paint", first), ("full", full), ("stall", stalls), ("switch", switches)] {
+            print(String(format: "READ %@ %@ n=%d first=%.2f p50=%.2f p95=%.2f max=%.2f",
+                         name, metric, samples.count, samples[0], percentile(samples, 0.5), percentile(samples, 0.95), samples.max()!))
+        }
         print(String(format: "\(name)　首屏 中位数 %.0f / P95 %.0f ms，全部送达 %.0f ms，主线程最长占用 P95 %.0f ms，切换 P95 %.0f ms（%d 次）",
                      percentile(first, 0.5), percentile(first, 0.95), percentile(full, 0.5), percentile(stalls, 0.95), percentile(switches, 0.95), runs))
     }
@@ -63,4 +67,6 @@ func milliseconds(since start: ContinuousClock.Instant) -> Double { (ContinuousC
     await measure("单个 1 MiB 代码块", "```\n" + String(repeating: "let value = 1 // 说明\n", count: 45_000) + "```\n", .reading, runs: 3)
     await measure("一万行表格", "| 甲 | 乙 | 丙 |\n|---|---|---|\n" + String(repeating: "| 一 | two | 三 |\n", count: 10_000), .reading, runs: 3)
     print(String(format: "footprint_mib %.1f", footprintMiB()))
+    try? await Task.sleep(for: .seconds(5))
+    print(String(format: "settled_footprint_mib %.1f", footprintMiB()))
 }

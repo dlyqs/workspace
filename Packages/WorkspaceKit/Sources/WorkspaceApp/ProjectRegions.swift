@@ -17,6 +17,13 @@ final class ProjectRegionRoot: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
     override var acceptsFirstResponder: Bool { true }
 
+    var moveInReview: ((Int) -> Bool)?
+    override func keyDown(with event: NSEvent) {
+        if window?.firstResponder === self, event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
+           event.keyCode == 125 || event.keyCode == 126, moveInReview?(event.keyCode == 125 ? 1 : -1) == true { return }
+        super.keyDown(with: event)
+    }
+
     @objc func performFindPanelAction(_ sender: Any?) {
         func text(in root: NSView) -> NSTextView? {
             guard !root.isHidden else { return nil }
@@ -60,7 +67,7 @@ final class TerminalDivider: NSView {
 
     init() {
         super.init(frame: .zero)
-        title.font = .systemFont(ofSize: 11, weight: .medium)
+        title.font = .systemFont(ofSize: 12, weight: .medium)
         title.textColor = .secondaryLabelColor
         button.isBordered = false
         button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "收起终端")

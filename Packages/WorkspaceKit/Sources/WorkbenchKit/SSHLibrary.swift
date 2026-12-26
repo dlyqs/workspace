@@ -2,15 +2,23 @@ import Foundation
 import Observation
 import SSHKit
 
+public protocol SSHPasswordStorage: Sendable {
+    func password(profile: UUID, target: SSHTarget) throws -> String?
+    func save(_ password: String, profile: UUID, target: SSHTarget) throws
+    func removeAll(profile: UUID) throws
+}
+
+extension PasswordStore: SSHPasswordStorage {}
+
 /// 保存的 VPS 列表。密码只经由钥匙串，不进入配置文件。
 @MainActor @Observable
 public final class SSHLibrary {
     public private(set) var profiles: [SSHProfile]
     @ObservationIgnored private let store: SSHProfileStore
-    @ObservationIgnored private let passwords: PasswordStore
+    @ObservationIgnored private let passwords: any SSHPasswordStorage
     @ObservationIgnored private let command: SSHCommand
 
-    public init(store: SSHProfileStore, passwords: PasswordStore, command: SSHCommand = SSHCommand()) {
+    public init(store: SSHProfileStore, passwords: any SSHPasswordStorage, command: SSHCommand = SSHCommand()) {
         self.store = store
         self.passwords = passwords
         self.command = command

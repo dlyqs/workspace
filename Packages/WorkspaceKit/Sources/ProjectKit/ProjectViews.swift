@@ -61,13 +61,7 @@ public struct ProjectFilesView: View {
                 if let viewer = model.preview ?? model.viewer {
                     FileView(model: viewer, panel: model, title: title(viewer.path), toggleList: isNarrow ? { model.fileList.isOpen.toggle() } : nil)
                 } else {
-                    ContentUnavailableView {
-                        Label("没有打开的文件", systemImage: "doc.text")
-                    } description: {
-                        Text("从目录中选择文件，或按 ⌥⌘O 查找。")
-                    } actions: {
-                        if isNarrow { Button("显示目录") { model.fileList.isOpen = true } }
-                    }
+                    ProjectHome(model: model, narrow: isNarrow)
                 }
             }
         }
@@ -84,6 +78,32 @@ public struct ProjectFilesView: View {
 
     private func title(_ path: String) -> String {
         path.hasPrefix(model.session.path + "/") ? String(path.dropFirst(model.session.path.count + 1)) : path
+    }
+}
+
+/// 复用目录树已加载的根节点，不发起额外扫描或自动选中文件。
+private struct ProjectHome: View {
+    let model: ProjectWindowModel
+    let narrow: Bool
+
+    var body: some View {
+        let tree = model.session.tree
+        let files = tree.rows.filter { $0.depth == 0 && !$0.entry.isDirectory && !$0.entry.isLink }
+        let readme = files.first { ($0.entry.name as NSString).deletingPathExtension.lowercased() == "readme" }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Label(model.session.name, systemImage: "folder").font(.title2.bold()).lineLimit(1)
+                if narrow { Button("显示目录") { model.fileList.isOpen = true } }
+                Text(tree.isUnreadable ? "无法读取项目，请检查位置和权限。" : "选择根目录文件，或按 ⌥⌘O 查找。")
+                    .foregroundStyle(.secondary)
+                ForEach((readme.map { [$0] } ?? []) + files.filter { $0.id != readme?.id }.prefix(11)) { row in
+                    Button { model.showFile(row.id) } label: {
+                        Label(row.entry.name, systemImage: row.id == readme?.id ? "book" : "doc.text")
+                            .lineLimit(1).truncationMode(.middle)
+                    }.buttonStyle(.link)
+                }
+            }.padding(24).frame(maxWidth: 480, alignment: .leading).frame(maxWidth: .infinity)
+        }
     }
 }
 
@@ -120,6 +140,7 @@ private struct TextNavigation: View {
 }
 
 private struct NavigationNotice: View {
+    @Environment(\.accessibilityReduceTransparency) private var solid
     let history: ReadingHistory
 
     var body: some View {
@@ -128,7 +149,7 @@ private struct NavigationNotice: View {
                 Text(notice).font(.callout).fixedSize(horizontal: false, vertical: true)
                 Button("关闭提示", systemImage: "xmark") { history.notice = nil }.labelStyle(.iconOnly).buttonStyle(.borderless)
             }
-            .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).padding(8)
+            .padding(8).background(solid ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial), in: RoundedRectangle(cornerRadius: 8)).padding(8)
         }
     }
 }
@@ -142,9 +163,27 @@ public struct ProjectGitView: View {
     public var body: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
-                GitBar(model: model, width: geometry.size.width)
-                Divider()
-                content(width: geometry.size.width).frame(maxWidth: .infinity, maxHeight: .infinity)
+                if geometry.size.width < 520 || model.section == .log || !model.session.isTrusted || model.session.repository == nil {
+                    GitBar(model: model, width: geometry.size.width)
+                    Divider()
+                }
+                if geometry.size.width < 520, !model.gitList.isOpen, model.section == .changes, let notice = model.session.notice {
+                    NoticeView(notice: notice) { model.session.notice = nil }.padding(8)
+                    Divider()
+                }
+                if let source = model.reviewSource {
+                    HStack(spacing: 8) {
+                        Button("返回差异", systemImage: "chevron.backward") { model.reviewSource = nil }
+                            .buttonStyle(.borderless).help("返回差异（⌘[）")
+                        Text(source.path).lineLimit(1).truncationMode(.middle).help(source.path)
+                        Spacer(minLength: 0)
+                        Text("只读 · \(source.version)").foregroundStyle(.secondary).lineLimit(1).help(source.version)
+                    }.font(.callout).padding(.horizontal, 10).frame(minHeight: 32)
+                    Divider()
+                    CodeView(content: source.content, identity: source.version + source.path, jump: source.jump)
+                } else {
+                    content(width: geometry.size.width).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
         .coordinateSpace(.named("project"))
@@ -174,9 +213,17 @@ public struct ProjectGitView: View {
             }
         } else {
             ListAndDetail(state: model.gitList, width: width) {
-                CommitPane(model: model)
+                VStack(spacing: 0) {
+                    if width >= 520 {
+                        GitBar(model: model, width: width, compact: true)
+                        Divider()
+                    }
+                    CommitPane(model: model)
+                }
             } detail: {
-                if width < 520, model.changes.change == nil {
+                if let status = session.status, status.changes.isEmpty, !status.isTruncated {
+                    ContentUnavailableView("没有变更", systemImage: "checkmark.circle", description: Text(model.branch ?? "工作区干净"))
+                } else if width < 520, model.changes.change == nil {
                     ContentUnavailableView {
                         Label("没有选中的文件", systemImage: "plus.forwardslash.minus")
                     } actions: { Button("显示变更列表") { model.gitList.isOpen = true } }
@@ -192,6 +239,7 @@ public struct ProjectGitView: View {
 private struct GitBar: View {
     @Bindable var model: ProjectWindowModel
     let width: CGFloat
+    var compact = false
 
     var body: some View {
         let session = model.session
@@ -215,16 +263,20 @@ private struct GitBar: View {
                 Button("取消", systemImage: "xmark.circle") { session.cancelOperation() }.labelStyle(.iconOnly).buttonStyle(.borderless).help("取消")
             }
             // 标题栏在此宽度下不显示分支。
-            if !model.isSideBySide, (380..<540).contains(width), let branch = model.branch {
+            if !compact, !model.isSideBySide, (380..<540).contains(width), let branch = model.branch {
                 Button { model.showsBranches.toggle() } label: {
                     Label(branch, systemImage: "arrow.triangle.branch").labelStyle(.titleAndIcon).lineLimit(1).truncationMode(.middle)
                 }
                 .frame(maxWidth: 130).help("分支：\(branch)")
                 .popover(isPresented: $model.showsBranches, arrowEdge: .bottom) { BranchMenu(model: model) { model.showsBranches = false } }
             }
-            SyncMenu(session: session, actions: model.actions)
+            if compact {
+                Menu("同步", systemImage: "arrow.triangle.2.circlepath") {
+                    SyncActions(session: session, actions: model.actions)
+                }.labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize().help("获取、拉取或推送")
+            } else { SyncMenu(session: session, actions: model.actions) }
         }
-        .controlSize(.small).padding(.horizontal, 10).padding(.vertical, 5)
+        .controlSize(.small).padding(.horizontal, 10).padding(.vertical, compact ? 9 : 5)
     }
 
     private func adjacent(_ step: Int, _ title: String, _ symbol: String) -> some View {
@@ -245,13 +297,11 @@ private struct SyncMenu: View {
     var body: some View {
         let ref = session.snapshot.currentRef
         Menu {
-            Button("获取") { actions.fetch() }.disabled(!session.isReady || session.snapshot.remotes.isEmpty)
-            Button("拉取") { actions.pull() }.disabled(!session.canStartOperation || ref?.upstream == nil)
-            Button("推送") { actions.push() }.disabled(!session.canStartOperation || session.snapshot.remotes.isEmpty || ref == nil)
+            SyncActions(session: session, actions: actions)
         } label: {
             Text((["同步"] + counts(ref)).joined(separator: " ")).monospacedDigit()
         }
-        .fixedSize().help(description(ref))
+        .fixedSize().help(description(ref) + "\n" + GitText.syncStatus(session))
     }
 
     private func counts(_ ref: GitRef?) -> [String] {
@@ -262,6 +312,18 @@ private struct SyncMenu: View {
     private func description(_ ref: GitRef?) -> String {
         guard let ref, let upstream = ref.upstream else { return "没有上游分支" }
         let name = upstream.replacing("refs/remotes/", with: "", maxReplacements: 1)
-        return ref.upstreamGone ? "上游 \(name) 已删除" : "\(name)：领先 \(ref.ahead)，落后 \(ref.behind)"
+        return ref.upstreamGone ? "未找到上游 \(name)，请获取后核对" : "\(name)：领先 \(ref.ahead)，落后 \(ref.behind)"
+    }
+}
+
+private struct SyncActions: View {
+    let session: ProjectSession
+    let actions: GitActions
+
+    var body: some View {
+        let ref = session.snapshot.currentRef
+        Button("获取") { actions.fetch() }.disabled(!session.isReady || session.snapshot.remotes.isEmpty)
+        Button("拉取") { actions.pull() }.disabled(!session.canStartOperation || ref?.upstream == nil)
+        Button("推送") { actions.push() }.disabled(!session.canStartOperation || session.snapshot.remotes.isEmpty || ref == nil)
     }
 }

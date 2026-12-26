@@ -67,7 +67,7 @@ public struct GitClient: Sendable {
     }
 
     public let executable: URL
-    let environment: [String: String]
+    private(set) var environment: [String: String]
 
     public init(executable: URL, searchPath: String, inherited: [String: String] = ProcessInfo.processInfo.environment) {
         self.executable = executable
@@ -84,6 +84,24 @@ public struct GitClient: Sendable {
         environment["SSH_ASKPASS"] = "/usr/bin/false"
         environment["SSH_ASKPASS_REQUIRE"] = "force"
         self.environment = environment
+    }
+
+    /// 预览用的索引和新增对象都放在临时目录，真实对象只作为读取来源。
+    func previewClient(in directory: URL, objects: URL) -> GitClient {
+        var copy = self
+        copy.environment["GIT_INDEX_FILE"] = directory.appendingPathComponent("index").path
+        copy.environment["GIT_OBJECT_DIRECTORY"] = directory.appendingPathComponent("objects").path
+        // Git 以冒号分隔对象目录，双引号内按 C 字符串解释。
+        let path = objects.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        copy.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = "\"\(path)\""
+        copy.environment["GIT_OPTIONAL_LOCKS"] = "0"
+        let options = [("core.hooksPath", "/dev/null"), ("core.splitIndex", "false"), ("core.fsmonitor", "false")]
+        copy.environment["GIT_CONFIG_COUNT"] = String(options.count)
+        for (i, setting) in options.enumerated() {
+            copy.environment["GIT_CONFIG_KEY_\(i)"] = setting.0
+            copy.environment["GIT_CONFIG_VALUE_\(i)"] = setting.1
+        }
+        return copy
     }
 
     public static func system(resolver: ExecutableResolver = ExecutableResolver()) -> GitClient? {

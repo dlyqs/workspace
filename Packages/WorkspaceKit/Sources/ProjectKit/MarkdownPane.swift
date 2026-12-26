@@ -19,7 +19,7 @@ struct MarkdownPane: NSViewRepresentable {
         view.show(content, source: source, mode: mode, identity: identity, resources: resources)
         view.follow(jump)
     }
-    static func dismantleNSView(_ view: MarkdownContainer, coordinator: ()) { view.reader.cancel() }
+    static func dismantleNSView(_ view: MarkdownContainer, coordinator: ()) { view.reader.close() }
 }
 
 /// 源码与阅读视图。两者始终保留，切换时按源码行对齐，各自的选区和查找状态不丢失。
@@ -70,7 +70,11 @@ final class MarkdownContainer: NSView {
         let isSame = identity == self.identity
         if source.id != self.source?.id {
             line = isSame ? MarkdownSource.relocate(line, from: self.source?.headings ?? [], to: source.headings) : 1
-            if !isSame { loadedIdentity = nil }
+            if !isSame {
+                reader.cancel()
+                loadedIdentity = nil
+                reader.isHidden = true
+            }
             self.source = source
             self.identity = identity
             isStale = true
@@ -89,7 +93,7 @@ final class MarkdownContainer: NSView {
             isStale = false
             reader.load(source, resources: resources, at: line)
         }
-        if isSwitching { arrange() }
+        if isSwitching || !isSame { arrange() }
     }
 
     func follow(_ jump: FileViewerModel.Jump?) {
@@ -133,7 +137,7 @@ final class MarkdownContainer: NSView {
         defer { isArranging = false }
         let both = showsReader && showsCode, isNarrow = bounds.width < Self.narrowWidth
         code.isHidden = !showsCode
-        reader.isHidden = !showsReader
+        reader.isHidden = !showsReader || (reader.isReady && loadedIdentity == nil)
         divider.isHidden = !both
         guard both else {
             (showsReader ? reader : code).frame = bounds
@@ -194,5 +198,5 @@ final class MarkdownContainer: NSView {
         source = await Task.detached(priority: .userInitiated) { [source] in source.outlined() }.value
         await container.reader.finishLoading()
     }
-    public func close() { container.reader.cancel() }
+    public func close() { container.reader.close() }
 }

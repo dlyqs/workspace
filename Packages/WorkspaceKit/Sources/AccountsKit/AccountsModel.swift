@@ -11,7 +11,25 @@ public final class AccountRowModel: Identifiable {
     /// 正在查看用量趋势。
     public internal(set) var showsTrend = false
 
-    init(_ state: AccountState) { id = state.id; self.state = state }
+    private(set) var showsProgress = false
+    @ObservationIgnored private var progress: Task<Void, Never>?
+
+    init(_ state: AccountState) {
+        id = state.id
+        self.state = state
+        updateProgress()
+    }
+
+    func updateProgress() {
+        progress?.cancel()
+        showsProgress = false
+        guard state.status.isBusy else { progress = nil; return }
+        let deadline = ContinuousClock.now + .milliseconds(120)
+        progress = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            if !Task.isCancelled { self?.showsProgress = true }
+        }
+    }
 }
 
 @MainActor @Observable
@@ -27,6 +45,7 @@ public final class AccountsModel {
     public private(set) var sections: [Section] = []
     public private(set) var order = AccountOrder.added
     public private(set) var isSigningIn = false
+    public private(set) var isRefreshingAll = false
     public private(set) var message: String?
     public private(set) var historyUnavailable = false
     /// 还没有任何结果可显示，此时不能说没有账号。
@@ -82,7 +101,18 @@ public final class AccountsModel {
     }
     public func cancelLogin() { login?.cancel() }
     public func refresh(_ id: UUID) { Task { await store.refresh(id); reschedule() } }
-    public func refreshAll() { Task { await store.refreshAll(); reschedule() } }
+    public func refreshAll() {
+        guard !isRefreshingAll else { return }
+        isRefreshingAll = true
+        Task {
+            await store.refreshAll()
+            // 最后一次推送有可能还在主线程队列里。只取排序依据，不回写单行数据。
+            let result = await store.accounts
+            if Set(result.map(\.id)) == Set(rows.keys) { arrange(ranking: result) }
+            isRefreshingAll = false
+            reschedule()
+        }
+    }
     public func dismissMessage() { message = nil }
     /// 用户同意后读取桌面应用的登录，此时系统会弹出钥匙串授权。
     public func allow(_ client: LocalClient) { Task { await store.sync(client.service, consenting: client); reschedule() } }
@@ -159,10 +189,9 @@ public final class AccountsModel {
     public func reschedule() {
         schedule?.cancel()
         guard !visiblePanels.isEmpty else { schedule = nil; return }
-        schedule = Task { [weak self, store] in
+        schedule = Task { [store] in
             while !Task.isCancelled {
                 let next = await store.refreshDue()
-                self?.arrange()
                 guard let next else { return }
                 // 至少间隔一分钟，避免异常数据造成连续请求。
                 let delay = min(max(next.timeIntervalSinceNow, 60), RefreshPolicy.interval)
@@ -176,6 +205,8 @@ public final class AccountsModel {
     // MARK: 内部
 
     func apply(_ states: [AccountState], clients: [LocalClientState] = []) {
+        let loginChanged = order == .added && self.states.filter { !$0.clients.isEmpty }.map(\.id)
+            != states.filter { !$0.clients.isEmpty }.map(\.id)
         self.states = states
         self.clients = clients
         let discovering = states.isEmpty && clients.contains(where: \.isReading), ignored = clients.contains(where: \.isIgnored)
@@ -187,12 +218,17 @@ public final class AccountsModel {
             guard let row = rows[state.id] else { rows[state.id] = AccountRowModel(state); continue }
             guard row.state != state else { continue }
             let hasNewData = row.state.snapshot != state.snapshot
+            let busyChanged = row.state.status.isBusy != state.status.isBusy
             row.state = state
+            if busyChanged { row.updateProgress() }
             if hasNewData, row.showsTrend { loadHistory(row) }
         }
-        // 刷新期间不重排，避免行在用户点击时移动。
-        if !states.contains(where: { $0.status == .refreshing }) || ids != Set(sections.flatMap { $0.rows.map(\.id) })
-            || notices != sections.flatMap(\.notices) { arrange() }
+        // 局部刷新结束和定时检查都不重新排序，保留菜单与键盘所在的行。
+        if loginChanged || ids != Set(sections.flatMap { $0.rows.map(\.id) }) {
+            arrange()
+        } else if notices != sections.flatMap(\.notices) {
+            arrange(keepOrder: true)
+        }
     }
 
     /// 授权提示显示期间保留该条目，避免界面跳动。
@@ -200,10 +236,12 @@ public final class AccountsModel {
         AccountService.allCases.flatMap { service in clients.filter { $0.client.service == service && $0.needsAttention } }
     }
 
-    private func arrange() {
+    private func arrange(ranking: [AccountState]? = nil, keepOrder: Bool = false) {
         let now = Date()
         let arranged = AccountService.allCases.compactMap { service -> Section? in
-            let accounts = order.sorted(states.filter { $0.record.service == service }, now: now)
+            let accounts = keepOrder
+                ? sections.first(where: { $0.service == service })?.rows.map(\.state) ?? []
+                : order.sorted((ranking ?? states).filter { $0.record.service == service }, now: now)
             let notices = notices.filter { $0.client.service == service }
             return accounts.isEmpty && notices.isEmpty ? nil
                 : Section(service: service, rows: accounts.compactMap { rows[$0.id] }, notices: notices)

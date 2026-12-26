@@ -3,19 +3,36 @@ import WorkbenchKit
 import WorkspaceCore
 
 extension Launcher {
-    /// 只读取已创建的内容和 v2 描述。不能为后台面板创建内容或取终端的当前目录。
+    /// 只读已挂载的会话和布局描述。列举候选不扫描目录，也不创建后台内容。
     private func describe(_ panel: PanelDescriptor) -> (type: String, detail: String) {
         let source = workbench().content(panel.id)
+        func directory(_ terminal: TerminalPanel?, saved: String?) -> String {
+            let path = terminal?.session.workingDirectory ?? saved
+            return path.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "~"
+        }
         switch panel.kind {
         case let .project(pane):
             let project = source as? ProjectPanel
-            let view = project?.model.view ?? pane.view
-            let file = project.map { $0.model.file } ?? pane.file
-            let prefix = pane.path + "/"
-            let path = file.map { $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : ($0 as NSString).lastPathComponent }
-            return ("项目 · " + view.title, path ?? "")
+            let model = project?.model
+            let view = model?.view ?? pane.view
+            let type = "项目 · " + view.title
+            switch view {
+            case .terminal:
+                return (type, directory(project?.terminal, saved: pane.directory ?? pane.path))
+            case .git:
+                let section = (model?.section ?? pane.section) == .log ? "日志" : "变更"
+                return (type, [section, model?.reviewPath].compactMap { $0 }.joined(separator: " · "))
+            case .files:
+                let prefix = pane.path + "/"
+                let file = project.map { $0.model.file } ?? pane.file
+                let line = model?.viewer.map { ":\($0.currentLine)" } ?? ""
+                let path = file.map { $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : ($0 as NSString).lastPathComponent }
+                return (type, (path ?? "") + line)
+            }
         case .ssh: return ("SSH", source?.status?.text ?? (source is SSHPanel ? "已连接" : "未连接"))
-        case .terminal: return ("终端", source?.status?.text ?? "")
+        case let .terminal(saved):
+            let path = directory(source as? TerminalPanel, saved: saved)
+            return ("终端", [path, source?.status?.text].compactMap { $0 }.joined(separator: " · "))
         case .accounts: return ("账号", "")
         case .blank: return ("空白面板", "")
         }
@@ -24,10 +41,12 @@ extension Launcher {
     func searchItems() -> [OpenItem] {
         let desk = workbench()
         let ranks = Dictionary(uniqueKeysWithValues: desk.recentPanels.enumerated().map { ($1, $0) })
-        var opened: [(otherWindow: Bool, rank: Int, item: OpenItem)] = []
+        let previous = desk.previousPanelID
+        var opened: [OpenItem] = []
         for (windowIndex, window) in desk.layout.windows.enumerated() {
             let other = window.id != desk.focusedWindow
-            let location = other ? "macOS 窗口 \(windowIndex + 1) · " : ""
+            let label = other ? "其他窗口 \(windowIndex + 1)" : "当前窗口"
+            var group: [(rank: Int, item: OpenItem)] = []
             for (index, tab) in window.tabs.enumerated() {
                 let tabName = desk.tabTitle(tab)
                 for (offset, panel) in tab.panels.enumerated() {
@@ -42,23 +61,22 @@ extension Launcher {
                     case .accounts: symbol = "person.crop.circle"
                     case .blank: symbol = "rectangle"
                     }
-                    let current = panel.id == desk.focusedPanel ? "当前 · " : ""
+                    let current = panel.id == desk.focusedPanel ? "当前 · " : panel.id == previous ? "上次 · " : ""
+                    let zoom = tab.zoomed.map { $0 == panel.id ? " · 已放大" : " · 切换放大" } ?? ""
                     let name = title == tabName ? "" : " · " + tabName
-                    let position = "\(location)标签 \(index + 1)\(name) · 面板 \(offset + 1)"
-                    let summary = detail.isEmpty ? position : position + "　" + detail
-                    let item = OpenItem(section: .opened, symbol: symbol, title: title, note: current + type,
-                                        subtitle: summary, detail: [position, detail, search].filter { !$0.isEmpty }.joined(separator: "\n"),
+                    let position = "标签 \(index + 1) · 面板 \(offset + 1)" + name
+                    let summary = [detail, position].filter { !$0.isEmpty }.joined(separator: "　")
+                    let item = OpenItem(section: .opened, windowLabel: label, symbol: symbol, title: title,
+                                        note: current + type + zoom, subtitle: summary,
+                                        detail: [label, position, detail, search].filter { !$0.isEmpty }.joined(separator: "\n"),
                                         action: .reveal(panel.id))
-                    opened.append((other, ranks[panel.id] ?? Int.max, item))
+                    group.append((ranks[panel.id] ?? Int.max, item))
                 }
             }
+            let sorted = group.sorted { $0.rank < $1.rank }.map(\.item)
+            if other { opened.append(contentsOf: sorted) } else { opened.insert(contentsOf: sorted, at: 0) }
         }
-        let sorted = opened.sorted { lhs, rhs in
-            if lhs.otherWindow != rhs.otherWindow { return !lhs.otherWindow }
-            return lhs.rank < rhs.rank
-        }
-        let choices = items.filter { if case .reveal = $0.action { return false }; return true }
-        return choices.filter { $0.section == .create } + sorted.map(\.item) + choices.filter { $0.section != .create }
+        return opened + items.filter { if case .reveal = $0.action { return false }; return true }
     }
 
     func tabItems() -> [OpenItem] {
@@ -88,7 +106,11 @@ extension Launcher {
         switch item.action {
         case let .reveal(id):
             if case .ssh = desk.layout.panel(id)?.kind { return "↩ 切换到已有 SSH 面板，不发起连接" }
-            return "↩ 切换到已有面板"
+            let other = desk.layout.window(containing: id)?.id != desk.focusedWindow
+            if let zoom = desk.layout.tab(containing: id)?.zoomed, zoom != id {
+                return other ? "↩ 切到其他窗口并放大此面板" : "↩ 放大此面板　⇧⌘↩ 还原分屏"
+            }
+            return other ? "↩ 切换到其他窗口" : "↩ 切换到此面板"
         case .tab: return "↩ 切换标签页"
         case .navigation: return "↩ 执行「\(item.title)」"
         case .addServer: return "↩ 添加服务器配置"
@@ -143,5 +165,60 @@ extension Launcher {
         guard let item = navigationCommands().first(where: { $0.key == key })?.item,
               let action = item.action, let target = item.target else { return }
         NSApplication.shared.sendAction(action, to: target, from: item)
+    }
+}
+
+extension Launcher {
+    static func projectBadge(_ id: UUID, in desk: WorkbenchController) -> ProjectBadge? {
+        guard case .project = desk.layout.panel(id)?.kind else { return nil }
+        guard let source = desk.content(id) else {
+            return ProjectBadge("", symbol: "questionmark.circle", detail: "尚未打开，Git 状态未知")
+        }
+        guard let panel = source as? ProjectPanel else {
+            return ProjectBadge("", symbol: "folder.badge.questionmark", detail: "项目路径失效", warning: true)
+        }
+        let model = panel.model, session = model.session
+        guard session.isLoaded else { return ProjectBadge("", symbol: "clock", detail: "正在识别仓库") }
+        if let problem = session.problem {
+            return ProjectBadge("", symbol: "exclamationmark.triangle", detail: problem, warning: true)
+        }
+        guard session.repository != nil else {
+            return session.lostRepository || model.gitUnavailable
+                ? ProjectBadge("", symbol: "exclamationmark.triangle", detail: "仓库已失效，请重新检查", warning: true)
+                : ProjectBadge("", symbol: "minus.circle", detail: "没有 Git 仓库")
+        }
+        guard session.isTrusted else { return ProjectBadge("", symbol: "lock", detail: "尚未信任，未读取工作区") }
+        guard let status = session.status, !session.refreshingStatus, session.activity == nil else {
+            return ProjectBadge("", symbol: "arrow.triangle.2.circlepath", detail: session.activity ?? "正在更新变更")
+        }
+        let count = session.changedPaths
+        let conflict = session.conflicts
+        let newTab = model.isPinned && model.view != .git
+        let branch = model.branch ?? "Git"
+        let total = "\(count)" + (status.isTruncated ? "+" : "")
+        let detail = count == 0 && !status.isTruncated ? "无变更" : "\(total) 个文件有变更" + (conflict > 0 ? "，\(conflict) 个冲突" : "")
+        let label = count == 0 && !status.isTruncated ? "干净" : total + (conflict > 0 ? " !\(conflict)" : "")
+        return ProjectBadge(label, symbol: newTab ? "arrow.up.forward.square" : "arrow.triangle.branch",
+                            detail: "\(panel.title) · \(branch) · \(detail)，" + (newTab ? "已固定，在新标签页查看 Git 变更" : "查看 Git 变更"),
+                            actionable: true, warning: conflict > 0)
+    }
+
+    func openChanges(_ id: UUID) {
+        let desk = workbench()
+        guard let panel = desk.content(id) as? ProjectPanel, desk.projectBadge?(id)?.actionable == true else { return }
+        let model = panel.model
+        let target: ProjectPanel
+        if model.isPinned && model.view != .git {
+            let new = desk.open(.project(ProjectPane(path: model.session.path, view: .git)), inNewTab: true)
+            guard let created = desk.content(new) as? ProjectPanel else { return }
+            target = created
+        } else {
+            desk.reveal(id)
+            target = panel
+        }
+        target.model.reviewChanges()
+        guard projects.current === target.model, target.model.view == .git, let window = target.view.window else { return }
+        window.layoutIfNeeded()
+        window.makeFirstResponder(target.focusView)
     }
 }

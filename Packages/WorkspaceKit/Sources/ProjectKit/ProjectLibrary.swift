@@ -55,6 +55,11 @@ public final class ProjectLibrary {
         return session
     }
 
+    /// 只在主动打开目录时使用。恢复的面板仍以布局中保存的工具为准。
+    public func preferredView(for path: String) -> ProjectView {
+        records.first { $0.path == path }?.view ?? .files
+    }
+
     public func forget(_ path: String) {
         sessions[path]?.value?.removeRecent(nil)
         records.removeAll { $0.path == path }

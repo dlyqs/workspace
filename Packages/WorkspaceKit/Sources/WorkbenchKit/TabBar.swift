@@ -52,7 +52,7 @@ final class TabBar: NSView {
     private var offset: CGFloat = 0
     private var hovered: (tab: UUID, since: ContinuousClock.Instant)?
     /// 正在拖动的标签及其左边缘。
-    private var dragged: (id: UUID, x: CGFloat)?
+    private var dragged: (id: UUID, x: CGFloat, index: Int)?
     /// 连续点按关闭时保持标签宽度，下一个关闭按钮正好在指针下。指针离开后恢复。
     private var heldWidth: CGFloat?
     private var isPointerInside = false
@@ -131,6 +131,7 @@ final class TabBar: NSView {
         let activeChanged = items.first(where: \.isActive)?.id != self.items.first(where: \.isActive)?.id || items.count != self.items.count
         let isClosing = items.count < self.items.count, isReordering = items.map(\.id) != self.items.map(\.id) && items.count == self.items.count
         if isClosing, isPointerInside { heldWidth = heldWidth ?? itemWidth } else if items.count > self.items.count { heldWidth = nil }
+        if items.map(\.id) != self.items.map(\.id) { cancelDrag() }
         self.items = items
         let ids = Set(items.map(\.id))
         for (id, view) in views where !ids.contains(id) {
@@ -142,13 +143,21 @@ final class TabBar: NSView {
             let view = views[item.id] ?? make(item.id)
             view.show(item)
         }
-        // 当前标签盖在相邻标签之上，拖动经过时不会与它们的文字重叠。
-        let active = items.first(where: \.isActive).flatMap { views[$0.id] }
-        let order = items.compactMap { views[$0.id] }.filter { $0 !== active } + [shape, active].compactMap { $0 }
-        if strip.subviews != order { strip.subviews = order }
+        updateStacking()
+        let active = items.first(where: \.isActive)
         shape.isHidden = active == nil
         arrange(revealsActive: activeChanged, animates: isClosing || isReordering)
         updateSeparators()
+    }
+
+    private func updateStacking() {
+        let active = items.first(where: \.isActive).flatMap { views[$0.id] }
+        let moving = dragged.flatMap { views[$0.id] }
+        var order: [NSView] = items.compactMap { views[$0.id] }.filter { $0 !== active && $0 !== moving }
+        order.append(shape)
+        if let active, active !== moving { order.append(active) }
+        if let moving { order.append(moving) }
+        if strip.subviews != order { strip.subviews = order }
     }
 
     private func make(_ id: UUID) -> TabItemView {
@@ -158,7 +167,7 @@ final class TabBar: NSView {
         view.onRename = { [weak self] in self?.workbench.renameTab(id, to: $0) }
         view.onHover = { [weak self] in self?.updateSeparators() }
         view.onDrag = { [weak self] in self?.drag(id, pointer: $0, grab: $1) }
-        view.onDrop = { [weak self] in self?.drop() }
+        view.onDrop = { [weak self] in self?.drop(at: $0) }
         views[id] = view
         strip.addSubview(view)
         return view
@@ -191,10 +200,10 @@ final class TabBar: NSView {
         return heldWidth.map { min($0, natural) } ?? natural
     }
 
-    private var positions: [CGRect] {
+    private func positions(for order: [Item]) -> [CGRect] {
         let width = itemWidth, flare = ActiveTabShape.flare
         var x = flare
-        return items.map { item in
+        return order.map { item in
             let w = item.isActive ? max(width, min(144, room - 2 * flare)) : width
             defer { x += w + Self.spacing }
             return CGRect(x: x, y: Self.top, width: w, height: bounds.height - Self.top)
@@ -206,7 +215,12 @@ final class TabBar: NSView {
     }
 
     private func arrange(revealsActive: Bool, animates: Bool = false) {
-        let flare = ActiveTabShape.flare, frames = positions, room = room
+        var order = items
+        if let dragged, let from = order.firstIndex(where: { $0.id == dragged.id }) {
+            let item = order.remove(at: from)
+            order.insert(item, at: dragged.index)
+        }
+        let flare = ActiveTabShape.flare, frames = positions(for: order), room = room
         let total = (frames.last?.maxX ?? 0) + flare
         if revealsActive, let active = items.firstIndex(where: \.isActive) {
             let frame = frames[active]
@@ -225,7 +239,7 @@ final class TabBar: NSView {
             context.duration = animates ? 0.16 : 0
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             place(strip, NSRect(x: 0, y: 0, width: end, height: bounds.height), animates: animates)
-            for (index, item) in items.enumerated() {
+            for (index, item) in order.enumerated() {
                 guard let view = views[item.id] else { continue }
                 var frame = frames[index].offsetBy(dx: -offset, dy: 0)
                 let isDragged = dragged?.id == item.id
@@ -285,26 +299,46 @@ final class TabBar: NSView {
 
     // MARK: 拖动排序
 
-    /// 标签跟随指针，经过的标签让出位置。`grab` 为按下处到标签左边缘的距离。
-    private func drag(_ id: UUID, pointer x: CGFloat, grab: CGFloat) {
-        dragged = (id, x - grab)
-        reorder(id, x: x)
-        arrange(revealsActive: false)
+    /// 拖动期间只移动视图。松开前不修改标签、持久布局或最近使用顺序。
+    private func drag(_ id: UUID, pointer: CGPoint, grab: CGFloat) {
+        guard let from = items.firstIndex(where: { $0.id == id }) else { return }
+        let valid = strip.bounds.contains(pointer)
+        let index = valid ? insertion(from: from, x: pointer.x) : from
+        let x = valid ? pointer.x - grab : positions(for: items)[from].minX - offset
+        let changed = dragged?.index != index
+        dragged = (id, x, index)
+        updateStacking()
+        arrange(revealsActive: false, animates: changed)
     }
 
-    private func drop() {
-        guard dragged != nil else { return }
+    private func drop(at point: CGPoint) {
+        guard let drag = dragged, let from = items.firstIndex(where: { $0.id == drag.id }) else { return }
         dragged = nil
+        updateStacking()
+        if strip.bounds.contains(point) {
+            let index = insertion(from: from, x: point.x)
+            if index != from { workbench.moveTab(drag.id, to: index) }
+        }
         arrange(revealsActive: false, animates: true)
     }
 
-    /// 指针越过相邻标签的中线时交换顺序。
-    func reorder(_ id: UUID, x: CGFloat) {
-        guard let from = items.firstIndex(where: { $0.id == id }) else { return }
-        let frames = positions, position = x + offset
-        let to = frames.firstIndex { $0.maxX >= position } ?? items.count - 1
-        guard to != from else { return }
-        if to > from ? position > frames[to].midX : position < frames[to].midX { workbench.moveTab(id, to: to) }
+    @discardableResult
+    func cancelDrag() -> Bool {
+        guard let drag = dragged else { return false }
+        views[drag.id]?.cancelDrag()
+        dragged = nil
+        updateStacking()
+        arrange(revealsActive: false)
+        return true
+    }
+
+    /// 比较原始位置，避免在动画中被让位的标签反复触发重排。
+    private func insertion(from: Int, x: CGFloat) -> Int {
+        let frames = positions(for: items), position = x + offset
+        var index = from
+        while index + 1 < frames.count && position > frames[index + 1].midX { index += 1 }
+        while index > 0 && position < frames[index - 1].midX { index -= 1 }
+        return index
     }
 
     func beginRenaming(_ id: UUID) { views[id]?.beginRenaming() }
@@ -404,8 +438,8 @@ private final class TabItemView: NSView, NSTextFieldDelegate {
     /// 参数为 nil 表示没有改动。
     var onRename: ((String?) -> Void)?
     var onHover: (() -> Void)?
-    var onDrag: ((_ pointer: CGFloat, _ grab: CGFloat) -> Void)?
-    var onDrop: (() -> Void)?
+    var onDrag: ((_ pointer: CGPoint, _ grab: CGFloat) -> Void)?
+    var onDrop: ((CGPoint) -> Void)?
     var isTargeted = false { didSet { if isTargeted != oldValue { needsDisplay = true } } }
     var showsSeparator = false { didSet { if showsSeparator != oldValue { needsDisplay = true } } }
     private(set) var isHovered = false
@@ -448,10 +482,10 @@ private final class TabItemView: NSView, NSTextFieldDelegate {
         guard item != self.item else { return }
         self.item = item
         label.stringValue = item.title
-        label.textColor = item.isActive ? .labelColor : .secondaryLabelColor
+        label.textColor = .labelColor
         // 有提醒时，警告图标取代内容图标。
         icon.image = NSImage(systemSymbolName: item.isMarked ? "exclamationmark.triangle.fill" : item.symbol, accessibilityDescription: nil)
-        icon.contentTintColor = item.isMarked ? .systemOrange : item.isActive ? .labelColor : .secondaryLabelColor
+        icon.contentTintColor = item.isMarked || item.isActive ? .labelColor : .secondaryLabelColor
         toolTip = item.isMarked ? "\(item.title)：有程序结束或连接断开" : item.title
         setAccessibilityLabel(item.isMarked ? "\(item.title)，有程序结束或连接断开" : item.title)
         setAccessibilityValue(item.isActive)
@@ -508,19 +542,27 @@ private final class TabItemView: NSView, NSTextFieldDelegate {
         if event.clickCount == 2 { return beginRenaming() }
         pressed = (event.locationInWindow.x, convert(event.locationInWindow, from: nil).x)
         isDragging = false
-        onSelect?()
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let pressed, let superview else { return }
         if !isDragging, abs(event.locationInWindow.x - pressed.x) < 5 { return }
         isDragging = true
-        onDrag?(superview.convert(event.locationInWindow, from: nil).x, pressed.grab)
+        onDrag?(superview.convert(event.locationInWindow, from: nil), pressed.grab)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard pressed != nil, let superview else { return }
+        defer { cancelDrag() }
+        if isDragging {
+            onDrop?(superview.convert(event.locationInWindow, from: nil))
+        } else if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onSelect?()
+        }
+    }
+
+    func cancelDrag() {
         pressed = nil
-        if isDragging { onDrop?() }
         isDragging = false
     }
 

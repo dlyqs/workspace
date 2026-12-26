@@ -65,6 +65,8 @@ public protocol PanelContent: AnyObject, Sendable {
     /// 程序已结束或连接已断开。
     var hasEnded: Bool { get }
     var onChange: (() -> Void)? { get set }
+    func canNavigateReading(forward: Bool) -> Bool
+    func navigateReading(forward: Bool)
     func focusEntered(_ view: NSView, byClick: Bool)
     func activate()
     func systemDidWake()
@@ -79,6 +81,8 @@ public extension PanelContent {
     var splitKind: PanelDescriptor.Kind { .terminal(directory: nil) }
     var closeWarning: String? { nil }
     var hasEnded: Bool { false }
+    func canNavigateReading(forward: Bool) -> Bool { false }
+    func navigateReading(forward: Bool) {}
     func focusEntered(_ view: NSView, byClick: Bool) {}
     func activate() {}
     func systemDidWake() {}

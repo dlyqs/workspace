@@ -4,6 +4,7 @@ import WorkspaceCore
 struct AccountCard: View {
     let row: AccountRowModel
     let model: AccountsModel
+    var compact = false
 
     var body: some View {
         // 每分钟更新倒计时。面板不可见时系统会停止该计时。
@@ -18,12 +19,16 @@ struct AccountCard: View {
                 }
                 footer(now)
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(compact ? 8 : 14)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .card()
         .contextMenu { menuItems }
         .accessibilityElement(children: .contain).accessibilityLabel(name)
+    }
+
+    private var adaptiveRow: AnyLayout {
+        compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
     }
 
     private var account: AccountState { row.state }
@@ -32,27 +37,33 @@ struct AccountCard: View {
     // MARK: 标题
 
     private func header(_ now: Date) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        adaptiveRow {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
+                adaptiveRow {
                     Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle).help(name)
                     if let plan = account.snapshot?.plan {
-                        Text(AccountText.plan(plan)).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(AccountText.plan(plan)).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
-                            .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 5)).fixedSize()
+                            .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 5))
                     }
                 }
                 HStack(spacing: 5) {
                     if !account.clients.isEmpty { Circle().fill(.green).frame(width: 6, height: 6).accessibilityHidden(true) }
                     Text(origin(now)).lineLimit(1).truncationMode(.middle)
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
+            if !compact { Spacer(minLength: 0) }
             HStack(spacing: 0) {
-                if account.status.isBusy { ProgressView().controlSize(.small).frame(width: 24, height: 24).accessibilityLabel("正在刷新") } else if !account.isDormant {
-                    Button("刷新", systemImage: "arrow.clockwise") { model.refresh(row.id) }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.primary).frame(width: 24, height: 24).help("刷新 \(name)")
+                if !account.isDormant {
+                    Button {
+                        if !account.status.isBusy { model.refresh(row.id) }
+                    } label: {
+                        if row.showsProgress { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.clockwise") }
+                    }
+                    .buttonStyle(.borderless).frame(width: 28, height: 28)
+                    .accessibilityLabel(account.status.isBusy ? "正在更新" : "刷新 \(name)").help("刷新 \(name)")
                 }
                 Menu { menuItems } label: { Label("\(name) 的更多操作", systemImage: "ellipsis") }
                     .quietIcon(size: 24).help("更多操作")
@@ -77,8 +88,8 @@ struct AccountCard: View {
         if !windows.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 // 额度只限一部分模型时写明是哪些。
-                if let name = windows[0].poolName { Text(name).font(.caption.weight(.medium)) }
-                HStack(alignment: .top, spacing: 20) { ForEach(windows) { QuotaMeter(window: $0, now: now) } }
+                if let name = windows[0].poolName { Text(name).font(.callout.weight(.medium)) }
+                VStack(spacing: 12) { ForEach(windows) { QuotaMeter(window: $0, now: now, compact: compact) } }
             }
         }
     }
@@ -86,11 +97,11 @@ struct AccountCard: View {
     @ViewBuilder private func models(_ snapshot: QuotaSnapshot, _ now: Date) -> some View {
         let windows = snapshot.windows.filter { $0.poolID != snapshot.sharedPoolID }
         if !windows.isEmpty {
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
+            Grid(alignment: .leading, horizontalSpacing: compact ? 4 : 10, verticalSpacing: 7) {
                 ForEach(windows) { window in
                     GridRow {
                         Text("\(window.poolName ?? window.poolID) · \(AccountText.period(window.period))").foregroundStyle(.secondary).lineLimit(1)
-                        Meter(remaining: window.remainingPercent, height: 4)
+                        if !compact { Meter(remaining: window.remainingPercent, height: 4) }
                         Text(AccountText.remaining(window)).monospacedDigit().foregroundStyle(Tone(window.remainingPercent).text)
                             .gridColumnAlignment(.trailing)
                     }
@@ -98,7 +109,7 @@ struct AccountCard: View {
                     .accessibilityElement(children: .combine)
                 }
             }
-            .font(.caption)
+            .font(.callout)
         }
     }
 
@@ -121,13 +132,17 @@ struct AccountCard: View {
     }
 
     private func fact(_ title: String, _ value: String) -> some View {
-        HStack { Text(title).foregroundStyle(.secondary); Spacer(minLength: 8); Text(value).monospacedDigit().lineLimit(1) }
-            .font(.caption).accessibilityElement(children: .combine)
+        adaptiveRow {
+            Text(title).foregroundStyle(.secondary)
+            if !compact { Spacer(minLength: 8) }
+            Text(value).monospacedDigit()
+        }
+            .font(.callout).accessibilityElement(children: .combine)
     }
 
     // MARK: 状态
 
-    /// 正常时不显示。只说明为什么数据不是最新，以及怎么恢复。
+    /// 失败与过期时保留上次成功时间，不能用尝试时间冒充采样时间。
     @ViewBuilder private func footer(_ now: Date) -> some View {
         switch account.status {
         case .signingIn: EmptyView()
@@ -136,26 +151,34 @@ struct AccountCard: View {
         case let .failed(failure):
             warning(failure, now) { if let client = account.consentClient { Button("允许") { model.allow(client) } } }
         case .idle, .ready, .refreshing:
-            if account.snapshot != nil {
-                if account.isStale(at: now) { note(AccountText.lastSuccess(account, at: now) + (account.isDormant ? "，再次登录后更新" : "，可点刷新重试")) }
-                else if case .limited(until: nil) = account.availability(at: now) { note("额度已受限，恢复时间未提供") }
+            if let snapshot = account.snapshot {
+                VStack(alignment: .leading, spacing: 4) {
+                    if account.isStale(at: now) {
+                        Label(account.isDormant ? "数据已过期，再次登录后更新" : "数据已过期，请刷新", systemImage: "clock.badge.exclamationmark")
+                    } else if case .limited(until: nil) = account.availability(at: now) {
+                        Text("额度已受限，恢复时间未提供")
+                    }
+                    note((row.showsProgress ? "更新中 · " : "") + AccountText.lastSuccess(account, at: now))
+                        .help(AccountText.time(snapshot.sampledAt))
+                }
+                .font(.callout)
             } else if account.status == .refreshing { note("正在读取额度") } else { note("尚未取得额度") }
         }
     }
 
-    private func note(_ text: String) -> some View { Text(text).font(.caption).foregroundStyle(.secondary) }
+    private func note(_ text: String) -> some View { Text(text).font(.callout).foregroundStyle(.secondary) }
 
     private func warning(_ failure: AccountFailure, _ now: Date, @ViewBuilder action: () -> some View) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        adaptiveRow {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("注意")
             VStack(alignment: .leading, spacing: 1) {
                 Text(AccountText.failure(failure, service: account.record.service)).fixedSize(horizontal: false, vertical: true)
-                Text(AccountText.lastSuccess(account, at: now)).foregroundStyle(.secondary)
+                Text((account.isStale(at: now) && account.snapshot != nil ? "数据已过期 · " : "") + AccountText.lastSuccess(account, at: now)).foregroundStyle(.secondary)
             }
-            Spacer(minLength: 4)
-            action().controlSize(.small)
+            if !compact { Spacer(minLength: 4) }
+            action().controlSize(.small).fixedSize()
         }
-        .font(.caption)
+        .font(.callout)
     }
 
     @ViewBuilder private var menuItems: some View {
@@ -207,39 +230,37 @@ struct Meter: View {
 private struct QuotaMeter: View {
     let window: QuotaWindow
     let now: Date
+    let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(AccountText.period(window.period)).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 4)
+        VStack(alignment: .leading, spacing: 5) {
+            let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+            layout {
+                Text(AccountText.period(window.period)).font(.callout.weight(.medium))
                 if hasReset {
-                    Text("应已重置").font(.callout.weight(.medium))
-                    // 占位，使基线与旁边的数字对齐。
-                    Text(verbatim: "\u{200B}").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.leading, -4).accessibilityHidden(true)
+                    Text("待更新").font(.headline)
                 } else {
-                    if window.usedPercent != nil { Text("剩余").font(.caption).foregroundStyle(.secondary) }
-                    Text(AccountText.remaining(window)).font(.system(size: 20, weight: .semibold, design: .rounded)).monospacedDigit()
-                        .foregroundStyle(Tone(window.remainingPercent).text)
+                    if window.usedPercent != nil && !compact { Text("剩余").font(.callout).foregroundStyle(.secondary) }
+                    Text((compact && window.usedPercent != nil ? "剩余 " : "") + AccountText.remaining(window)).font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .monospacedDigit().foregroundStyle(Tone(window.remainingPercent).text).fixedSize()
                 }
+                if !compact { Spacer(minLength: 2) }
+                ViewThatFits(in: .horizontal) {
+                    if !moment.isEmpty && !compact { Text(countdown + " · " + moment) }
+                    Text(countdown).fixedSize(horizontal: false, vertical: true)
+                }.font(.callout).foregroundStyle(.secondary)
             }
-            .frame(height: 24, alignment: .bottom)
-            Meter(remaining: hasReset ? 100 : window.remainingPercent).opacity(hasReset ? 0.35 : 1)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { Text(countdown); Spacer(minLength: 6); Text(moment) }
-                Text(countdown)
-            }
-            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Meter(remaining: hasReset ? nil : window.remainingPercent)
         }
-        .frame(maxWidth: .infinity)
         .help(Self.tooltip(window, now))
         .accessibilityElement(children: .combine)
+        .accessibilityHint(moment)
     }
 
     private var hasReset: Bool { window.resetsAt.map { $0 <= now } ?? false }
     private var countdown: String {
         guard let reset = window.resetsAt else { return window.usedPercent == 0 ? "使用后开始计时" : "重置时间未提供" }
-        return hasReset ? "\(AccountText.moment(reset, from: now)) 重置" : "\(AccountText.countdown(to: reset, from: now))重置"
+        return hasReset ? "\(AccountText.moment(reset, from: now)) 已到重置时间" : "\(AccountText.countdown(to: reset, from: now))重置"
     }
     private var moment: String { hasReset ? "" : window.resetsAt.map { AccountText.moment($0, from: now) } ?? "" }
 
@@ -257,7 +278,7 @@ private struct ResetCreditsView: View {
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 12) { title; Spacer(minLength: 0); expirations(.trailing) }
-            VStack(alignment: .leading, spacing: 5) { title; expirations(.leading).padding(.leading, 21) }
+            VStack(alignment: .leading, spacing: 5) { title; expirations(.leading) }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -267,8 +288,8 @@ private struct ResetCreditsView: View {
 
     private var title: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: "arrow.counterclockwise").font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 15)
-            Text("可用重置 \(credits.availableCount) 次").font(.callout.weight(.medium)).monospacedDigit().fixedSize()
+            Image(systemName: "arrow.counterclockwise").font(.callout.weight(.semibold)).foregroundStyle(.secondary).frame(width: 15)
+            Text("可用重置 \(credits.availableCount) 次").font(.callout.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -280,6 +301,6 @@ private struct ResetCreditsView: View {
                     .foregroundStyle(isSoon ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)).fontWeight(isSoon ? .medium : .regular)
             }
         }
-        .font(.caption).monospacedDigit().fixedSize()
+        .font(.callout).monospacedDigit().fixedSize(horizontal: false, vertical: true)
     }
 }

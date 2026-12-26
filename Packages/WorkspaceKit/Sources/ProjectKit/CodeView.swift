@@ -9,7 +9,13 @@ final class CodeContent: Sendable {
     let lineCount: Int
     /// 差异才有。文件阅读只显示连续行号。
     let diff: [GitDiff.Line]?
+    enum Column { case old, new }
     let firstAddition: GitDiff.Line?
+    let firstRemoval: GitDiff.Line?
+    let layout: DiffLayout?
+    let column: Column?
+    let highlights: [Int: [NSRange]]
+    let secondary: [NSRange]
     let digits: Int
 
     private static let longestLine = 5000
@@ -18,6 +24,11 @@ final class CodeContent: Sendable {
     init(file text: String, focus: TextHit? = nil) {
         diff = nil
         firstAddition = nil
+        firstRemoval = nil
+        column = nil
+        layout = nil
+        highlights = [:]
+        secondary = []
         if let count = Self.plainLineCount(text) {
             focusedRange = focus.map { NSRange(location: $0.absoluteOffset, length: $0.match.utf16.count) }
             self.text = text
@@ -49,13 +60,34 @@ final class CodeContent: Sendable {
         digits = String(number).count
     }
 
-    init(diff: GitDiff) {
+    init(diff: GitDiff, column: Column? = nil, highlights: [Int: [NSRange]] = [:]) {
         focusedRange = nil
-        text = diff.lines.map { Self.clean($0.text) }.joined(separator: "\n")
+        self.column = column
+        let layout = column == nil ? DiffLayout(diff) : nil
+        self.layout = layout
+        let marks = layout?.highlights ?? highlights
+        var shown = "", secondary = [NSRange](), ranges = [Int: [NSRange]](), offset = 0, largest = 1
+        for (index, line) in diff.lines.enumerated() {
+            let value = Self.clean(line.text)
+            let length = value.utf16.count
+            if index > 0 { shown.append("\n") }
+            shown += value
+            if line.kind == .hunk || line.kind == .note {
+                secondary.append(NSRange(location: offset, length: length))
+            } else if let local = marks[index], value == line.text {
+                ranges[index] = local.map { NSRange(location: offset + $0.location, length: $0.length) }
+            }
+            offset += length + 1
+            largest = max(largest, line.old ?? 0, line.new ?? 0)
+        }
+        self.highlights = ranges
+        self.secondary = secondary
+        text = shown
         lineCount = diff.lines.count
         self.diff = diff.lines
         firstAddition = diff.lines.first { $0.kind == .added && $0.new != nil }
-        digits = String(max(1, diff.lines.map { max($0.old ?? 0, $0.new ?? 0) }.max() ?? 1)).count
+        firstRemoval = diff.lines.first { $0.kind == .removed && $0.old != nil }
+        digits = String(largest).count
     }
 
     /// 差异可能在点击之前已经过期。仅在后台核对目标行，避免在主线程遍历长文件。
@@ -117,7 +149,7 @@ struct CodeView: NSViewRepresentable {
     func makeNSView(context: Context) -> CodeContainer { CodeContainer() }
     func updateNSView(_ view: CodeContainer, context: Context) {
         view.onScroll = onScroll
-        view.textView.onOpenLine = onOpenLine
+        view.onOpenLine = onOpenLine
         view.show(content, identity: identity)
         view.follow(jump)
     }
@@ -134,6 +166,12 @@ final class CodeContainer: NSView {
     private var identity: String?
     /// 用户滚动后顶部对应的行，从 1 开始。
     var onScroll: ((Double) -> Void)?
+    var onOpenLine: ((GitDiff.Line) -> Void)? {
+        didSet {
+            gutter.onOpenLine = onOpenLine
+            textView.onOpenLine = onOpenLine
+        }
+    }
     private var isScrolling = false
     private var lastJump: UUID?
     private var pendingJump: FileViewerModel.Jump?
@@ -287,16 +325,13 @@ final class CodeContainer: NSView {
         textView.textStorage?.setAttributedString(NSAttributedString(string: content.text, attributes: [
             .font: Self.font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style, .baselineOffset: 2,
         ]))
-        if let lines = content.diff {
-            // 区块标题与说明弱化显示。
-            var location = 0
-            for (index, text) in content.text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).enumerated() {
-                let length = String(decoding: text, as: UTF8.self).utf16.count
-                if index < lines.count, lines[index].kind == .hunk || lines[index].kind == .note {
-                    textView.textStorage?.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: NSRange(location: location, length: length))
-                }
-                location += length + 1
+        textView.highlights = content.highlights
+        if let storage = textView.textStorage, !content.secondary.isEmpty {
+            storage.beginEditing()
+            for range in content.secondary {
+                storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
             }
+            storage.endEditing()
         }
         if isSame { selection.restore() } else { textView.setSelectedRange(NSRange(location: 0, length: 0)) }
         textView.lines = content.diff
@@ -311,25 +346,28 @@ final class CodeContainer: NSView {
 final class CodeTextView: NSTextView {
     var highlightedLine: Int? { didSet { needsDisplay = true } }
     var highlightToken: UUID?
+    var highlights = [Int: [NSRange]]()
     var lines: [GitDiff.Line]? { didSet { needsDisplay = true } }
     var onOpenLine: ((GitDiff.Line) -> Void)?
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = super.menu(for: event)
+        // AppKit 构建查词菜单时可能改变选择和视口，先保存按下时的文档坐标。
         let y = convert(event.locationInWindow, from: nil).y
         let row = Int(y / CodeContainer.lineHeight)
-        guard let lines, lines.indices.contains(row), onOpenLine != nil, let number = lines[row].new else { return menu }
+        let menu = super.menu(for: event)
+        guard let lines, lines.indices.contains(row), onOpenLine != nil, let number = lines[row].new ?? lines[row].old else { return menu }
         let result = menu?.copy() as? NSMenu ?? NSMenu()
         let item = NSMenuItem(title: "在文件中查看第 \(number) 行", action: #selector(openLine(_:)), keyEquivalent: "")
         item.target = self
-        item.representedObject = lines[row]
+        item.representedObject = (row, lines[row])
         result.insertItem(.separator(), at: 0)
         result.insertItem(item, at: 0)
         return result
     }
 
     @objc private func openLine(_ sender: NSMenuItem) {
-        if let line = sender.representedObject as? GitDiff.Line { onOpenLine?(line) }
+        if let (index, line) = sender.representedObject as? (Int, GitDiff.Line),
+           let lines, lines.indices.contains(index), lines[index] == line { onOpenLine?(line) }
     }
 
     override func drawBackground(in rect: NSRect) {
@@ -344,6 +382,15 @@ final class CodeTextView: NSTextView {
             guard let color = CodeGutter.background(lines[index].kind) else { continue }
             color.setFill()
             NSRect(x: rect.minX, y: CGFloat(index) * height, width: rect.width, height: height).fill(using: .sourceOver)
+            // 只请求可见行的字形矩形，制表符和宽字符也由文本系统排版。
+            guard let spans = highlights[index], let layoutManager, let textContainer else { continue }
+            color.withAlphaComponent(0.31).setFill()
+            for span in spans {
+                let glyphs = layoutManager.glyphRange(forCharacterRange: span, actualCharacterRange: nil)
+                let box = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+                NSRect(x: textContainerOrigin.x + box.minX, y: CGFloat(index) * height,
+                       width: box.width, height: height).fill(using: .sourceOver)
+            }
         }
     }
 }
@@ -352,7 +399,28 @@ final class CodeTextView: NSTextView {
 final class CodeGutter: NSView {
     var content: CodeContent? { didSet { needsDisplay = true } }
     var offset: CGFloat = 0
-    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+    var onOpenLine: ((GitDiff.Line) -> Void)? {
+        didSet { toolTip = onOpenLine == nil ? nil : "点行号查看该版本的源码" }
+    }
+
+    func target(at point: NSPoint) -> GitDiff.Line? {
+        guard let content, let lines = content.diff, point.y >= 0, point.x >= 0 else { return nil }
+        let row = Int((point.y + offset) / CodeContainer.lineHeight)
+        guard lines.indices.contains(row) else { return nil }
+        var line = lines[row]
+        let width = columnWidth(content)
+        guard point.x < (content.column == nil ? 2 : 1) * width else { return nil }
+        if content.column == .old || (content.column == nil && point.x < width) {
+            line.new = nil
+        } else { line.old = nil }
+        return line.new == nil && line.old == nil ? nil : line
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let line = target(at: convert(event.locationInWindow, from: nil)) { onOpenLine?(line) }
+    }
+
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
 
     override var isFlipped: Bool { true }
 
@@ -365,11 +433,11 @@ final class CodeGutter: NSView {
         }
     }
 
-    private func columnWidth(_ content: CodeContent) -> CGFloat { CGFloat(max(2, content.digits)) * 7 + 8 }
+    private func columnWidth(_ content: CodeContent) -> CGFloat { CGFloat(max(2, content.digits)) * 8 + 8 }
 
     func width(for content: CodeContent?) -> CGFloat {
         guard let content else { return 0 }
-        return content.diff == nil ? columnWidth(content) + 4 : columnWidth(content) * 2 + 16
+        return content.diff == nil ? columnWidth(content) + 4 : columnWidth(content) * (content.column == nil ? 2 : 1) + 16
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -379,7 +447,7 @@ final class CodeGutter: NSView {
         let height = CodeContainer.lineHeight, column = columnWidth(content)
         let first = max(0, Int(offset / height)), last = min(content.lineCount, Int((offset + bounds.height) / height) + 1)
         guard first < last else { return }
-        func draw(_ text: String, right: CGFloat, y: CGFloat, color: NSColor = .tertiaryLabelColor) {
+        func draw(_ text: String, right: CGFloat, y: CGFloat, color: NSColor = .labelColor) {
             let string = NSAttributedString(string: text, attributes: [.font: Self.font, .foregroundColor: color])
             string.draw(at: NSPoint(x: right - string.size().width, y: y + 2))
         }
@@ -393,10 +461,11 @@ final class CodeGutter: NSView {
                 color.setFill()
                 NSRect(x: 0, y: y, width: bounds.width, height: height).fill(using: .sourceOver)
             }
+            let right = content.column == nil ? column * 2 : column
             if let old = line.old { draw(String(old), right: column - 2, y: y) }
-            if let new = line.new { draw(String(new), right: column * 2 - 2, y: y) }
-            if line.kind == .added { draw("+", right: column * 2 + 12, y: y, color: .systemGreen) }
-            if line.kind == .removed { draw("−", right: column * 2 + 12, y: y, color: .systemRed) }
+            if let new = line.new { draw(String(new), right: right - 2, y: y) }
+            if line.kind == .added { draw("+", right: right + 12, y: y, color: .labelColor) }
+            if line.kind == .removed { draw("−", right: right + 12, y: y, color: .labelColor) }
         }
     }
 }

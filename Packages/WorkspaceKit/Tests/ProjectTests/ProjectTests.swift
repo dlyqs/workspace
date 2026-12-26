@@ -13,11 +13,11 @@ import WorkspaceCore
     let project: URL
     var prompts: [OperationPrompt] = []
 
-    init() async throws {
+    init(projectName: String = "示例项目") async throws {
         let temporary = realpath(NSTemporaryDirectory(), nil)!
         defer { free(temporary) }
         root = URL(fileURLWithPath: String(cString: temporary)).appendingPathComponent("ws-project-\(UUID().uuidString)")
-        project = root.appendingPathComponent("示例项目")
+        project = root.appendingPathComponent(projectName)
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         try "[user]\nname = 测试\nemail = t@example.com\n[init]\ndefaultBranch = main\n".write(to: root.appendingPathComponent(".gitconfig"), atomically: true, encoding: .utf8)
         let resolver = ExecutableResolver()
@@ -230,14 +230,24 @@ import WorkspaceCore
             let hook = bare.appendingPathComponent("hooks/pre-receive")
             try "#!/bin/sh\necho 服务器拒绝; exit 1\n".write(to: hook, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+            let initial = try #require(session.snapshot.head)
             actions.commitAndPush()
-            try await box.confirm(session)
+            try await box.confirm(session) {
+                #expect($0.review?.push?.destination == "origin/main")
+            }
+            let saved = try #require(session.snapshot.head)
+            #expect(initial != saved && session.notice?.title.contains(saved.prefix(8)) == true)
+            #expect(try await box.client.run(["rev-parse", "main"], in: bare, access: .read).line == initial)
+            #expect(session.notice?.recovery?.title == "重试推送")
             #expect(session.commit.message.isEmpty && session.snapshot.currentRef?.ahead == 1)
             #expect(session.notice?.title.hasPrefix("提交已完成，推送失败") == true && session.notice?.recovery != nil)
             try FileManager.default.removeItem(at: hook)
             session.notice?.recovery?.perform()
             try await box.confirm(session)
             #expect(session.snapshot.currentRef?.ahead == 0 && session.notice?.level == .success)
+            #expect(session.snapshot.head == saved)
+            #expect(try await box.client.run(["rev-parse", "main"], in: bare, access: .read).line == saved)
+            #expect(try await box.client.run(["rev-list", "--count", "main"], in: bare, access: .read).line == "2")
 
             // 消息在提交失败时保留。
             try box.write("a", "3\n")
@@ -248,7 +258,7 @@ import WorkspaceCore
             try "#!/bin/sh\nexit 1\n".write(to: local, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: local.path)
             actions.commit()
-            await session.finishOperation()
+            try await box.confirm(session)
             #expect(session.commit.message == "不会丢失" && session.notice?.level == .problem)
         }
     }
@@ -267,6 +277,10 @@ import WorkspaceCore
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
             session.commit.message = "m"
             actions.commit()
+            await session.finishOperation()
+            let pending = box.prompts.popLast()
+            let confirmation = try #require(pending)
+            confirmation.perform(confirmation)
             try await wait { FileManager.default.fileExists(atPath: started.path) }
             #expect(session.activity == "正在提交" && !session.isReady)
             session.cancelOperation()
@@ -296,13 +310,14 @@ import WorkspaceCore
             #expect(viewer.conflict?.ours?.text.hasPrefix("main") == true && viewer.conflict?.theirs?.text.hasPrefix("topic") == true)
             // 仍有标记时先提醒。
             actions.markResolved(change)
+            await session.finishOperation()
             let marker = box.prompts.popLast()
             #expect(marker?.title == "文件中仍有冲突标记")
             actions.resolve(change, using: .theirs)
             try await box.confirm(session)
             #expect(session.status?.changes(in: .conflicted).isEmpty == true)
             actions.continueOperation()
-            await session.finishOperation()
+            try await box.confirm(session)
             #expect(session.snapshot.operation == nil && session.notice?.title == "合并已完成")
 
             actions.integrate(.merge, topic)
@@ -324,7 +339,7 @@ import WorkspaceCore
             try await box.git("branch", "-u", "remote-side")
             let session = try await box.session(), actions = box.actions(session)
             actions.pull()
-            await session.finishOperation()
+            try await box.confirm(session)
             let last = box.prompts.popLast()
             let prompt = try #require(last)
             #expect(prompt.title == "main 与 remote-side 已分叉" && prompt.confirm == "合并" && prompt.alternative?.title == "变基")

@@ -15,23 +15,64 @@ struct DiffStateView: View {
     var body: some View {
         switch state {
         case .empty: ContentUnavailableView(emptyText, systemImage: "doc.text.magnifyingglass").frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .loading: ProgressView("正在读取差异").controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .loading:
+            ZStack {
+                if let label = position.progress { ProgressView(label).controlSize(.small) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task(id: identity) { await position.waitForDiff() }
         case let .message(text):
             VStack(spacing: 10) {
                 Text(text).multilineTextAlignment(.center)
                 Button("重新读取差异", action: retry)
             }.padding(8).frame(maxWidth: .infinity, maxHeight: .infinity)
         case let .text(content, _, isTruncated):
-            VStack(spacing: 0) {
-                CodeView(content: content, identity: identity, jump: position.jump,
-                         onScroll: position.scrolled, onOpenLine: onOpenLine)
-                if isTruncated {
-                    Divider()
-                    HStack {
-                        Text("差异较大，只显示开头部分").foregroundStyle(.secondary)
-                        Button("加载全部", action: loadAll)
+            GeometryReader { proxy in
+                let wide = proxy.size.width >= 720
+                let split = wide && position.prefersSplit
+                let count = content.layout?.hunks.count ?? 0
+                VStack(spacing: 0) {
+                    if count > 1 || wide {
+                        HStack(spacing: 8) {
+                            if count > 1 {
+                                Button("上一处改动", systemImage: "chevron.up") { position.moveHunk(-1) }
+                                    .disabled(position.activeHunk == 0).help("上一处改动")
+                                Text("\(position.activeHunk + 1) / \(count)").monospacedDigit().foregroundStyle(.secondary)
+                                Button("下一处改动", systemImage: "chevron.down") { position.moveHunk(1) }
+                                    .disabled(position.activeHunk + 1 >= count).help("下一处改动")
+                            }
+                            Spacer(minLength: 0)
+                            if wide {
+                                Picker("差异布局", selection: Bindable(position).prefersSplit) {
+                                    Text("统一").tag(false)
+                                    Text("左右对照").tag(true)
+                                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                            }
+                        }
+                        .font(.callout).labelStyle(.iconOnly).buttonStyle(.borderless).controlSize(.small)
+                        .padding(.horizontal, 12).frame(height: 30)
+                        Divider()
                     }
-                    .font(.callout).padding(6)
+                    if split, let columns = position.columns {
+                        DiffColumns(columns: columns, identity: identity, position: position, open: onOpenLine)
+                    } else {
+                        CodeView(content: content, identity: identity, jump: position.jump,
+                                 onScroll: position.scrolled, onOpenLine: onOpenLine)
+                    }
+                    if isTruncated {
+                        Divider()
+                        HStack {
+                            if position.expanded {
+                                Text("已达 64 MiB 或 12 万行上限，仅显示开头完整行")
+                            } else {
+                                Text("仅显示开头完整行")
+                                Button("加载更多", action: loadAll)
+                            }
+                        }.foregroundStyle(.secondary).font(.callout).padding(6)
+                    }
+                }
+                .task(id: split ? ObjectIdentifier(content) : nil) {
+                    if split { await position.prepareColumns(content) }
                 }
             }
         }
@@ -43,36 +84,41 @@ private struct PathHeader: View {
     let state: DiffState
     var area = false
     var panel: ProjectWindowModel?
+    var versions: String
+    var refreshing = false
 
     var body: some View {
         HStack(spacing: 8) {
             ChangeLetter(change: change)
-            Text(change.originalPath.map { "\($0) → \(change.path)" } ?? change.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-            if area { Text(GitText.name(change.area)).foregroundStyle(.secondary).fixedSize() }
+            let path = change.originalPath.map { "\($0) → \(change.path)" } ?? change.path
+            Text(path).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
+                .frame(minWidth: 24, alignment: .leading)
             Spacer(minLength: 0)
-            if case let .text(_, summary, _) = state { Text(summary).monospacedDigit().foregroundStyle(.secondary).fixedSize() }
+            Text(versions).foregroundStyle(.secondary).lineLimit(1).fixedSize().help(versions)
+            if refreshing {
+                Text("更新中").foregroundStyle(.secondary)
+            } else if case let .text(_, summary, _) = state {
+                Text(summary).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+            }
             if let panel {
-                let line = area && panel.mapsToWorktree(change) ? firstNewLine : nil
-                let title = line == nil ? "查看当前工作树文件" : "在文件中查看"
-                Button { panel.viewSource(change, line: line, historical: !area) } label: {
-                    ViewThatFits(in: .horizontal) {
-                        Label(title, systemImage: "doc.text.magnifyingglass").fixedSize()
-                        Image(systemName: "doc.text.magnifyingglass")
+                let title = "查看当前工作树文件"
+                if let content = state.content, let line = content.firstAddition ?? content.firstRemoval {
+                    let action = "查看\(line.new == nil ? "旧" : "新")版第 \(line.new ?? line.old ?? 1) 行"
+                    Button(action, systemImage: "doc.text.magnifyingglass") {
+                        panel.openReviewLine(line, in: change, content: content, historical: !area)
                     }
-                }
-                .buttonStyle(.borderless).accessibilityLabel(title)
-                .help(line?.new.map { "在文件中查看第 \($0) 行，右键点差异可指定其他新行" } ?? title)
-                .contextMenu {
-                    Button(title) { panel.viewSource(change, line: line, historical: !area) }
+                    .help(action + "，点行号可指定版本和行")
+                    .contextMenu {
+                        Button(action) { panel.openReviewLine(line, in: change, content: content, historical: !area) }
+                        Button(title) { panel.viewSource(change, historical: !area) }
+                    }
+                } else if change.kind != .deleted {
+                    Button(title, systemImage: "doc.text.magnifyingglass") { panel.viewSource(change, historical: !area) }.help(title)
                 }
             }
         }
-        .font(.callout).padding(.horizontal, 10).padding(.vertical, 5)
-    }
-
-    private var firstNewLine: GitDiff.Line? {
-        guard case let .text(content, _, _) = state else { return nil }
-        return content.firstAddition
+        .labelStyle(.iconOnly).buttonStyle(.borderless)
+        .font(.callout).padding(.horizontal, 10).frame(minHeight: 32)
     }
 }
 
@@ -91,7 +137,13 @@ public struct ChangeView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let change = model.change {
-                PathHeader(change: change, state: model.state, area: true, panel: model.panel)
+                let versions = switch change.area {
+                case .unstaged: "暂存区 → 工作区"
+                case .staged: model.session.status?.head == nil ? "空树 → 暂存区" : "HEAD → 暂存区"
+                case .untracked: "未跟踪 → 工作区"
+                case .conflicted: "冲突"
+                }
+                PathHeader(change: change, state: model.state, area: true, panel: model.panel, versions: versions, refreshing: model.refreshing)
                 Divider()
                 if let conflict = model.conflict, change.area == .conflicted {
                     ConflictView(change: change, conflict: conflict, session: model.session, actions: actions) {
@@ -108,12 +160,11 @@ public struct ChangeView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .onChange(of: model.session.status) { model.statusChanged() }
     }
 
     private func lineAction(_ change: GitFileChange) -> ((GitDiff.Line) -> Void)? {
-        guard let panel = model.panel, panel.mapsToWorktree(change) else { return nil }
-        return { panel.viewSource(change, line: $0) }
+        guard let panel = model.panel, let content = model.state.content else { return nil }
+        return { panel.openReviewLine($0, in: change, content: content, historical: false) }
     }
 }
 
@@ -128,14 +179,21 @@ private struct ConflictView: View {
     var body: some View {
         let sides = GitText.sides(session.snapshot)
         VStack(spacing: 0) {
-            HStack {
-                Text(GitText.conflict(change.conflictCode)).foregroundStyle(.secondary)
-                if let note = conflict.note { Text(note).foregroundStyle(.orange) }
-                Spacer(minLength: 0)
-                Button("用默认程序编辑", action: openExternally)
-                Button("标记为已解决") { actions.markResolved(change) }.disabled(!session.isReady)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(GitText.conflict(change.conflictCode)).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    conflictActions
+                }.fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(GitText.conflict(change.conflictCode)).foregroundStyle(.secondary)
+                    conflictActions
+                }
             }
-            .font(.callout).padding(8)
+            .font(.callout).controlSize(.small).padding(8)
+            if let note = conflict.note {
+                Label(note, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.primary).padding(.bottom, 6)
+            }
             Divider()
             VSplitView {
                 HSplitView {
@@ -148,12 +206,21 @@ private struct ConflictView: View {
         }
     }
 
+    @ViewBuilder private var conflictActions: some View {
+        Button("编辑结果", action: openExternally).help("用默认程序编辑，保存后标记为已解决")
+        Button("重新生成…") { actions.restoreConflict(change) }.disabled(!session.isReady)
+        Button("标记已解决…") { actions.markResolved(change) }.disabled(!session.isReady)
+    }
+
     private func side(_ title: String, _ content: CodeContent?, missing: String, _ choice: GitConflictSide?) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Text(title).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Text(title).font(.callout.weight(.medium)).lineLimit(2).truncationMode(.middle).help(title)
                 Spacer(minLength: 0)
-                if let choice { Button("采用") { actions.resolve(change, using: choice) }.controlSize(.small).disabled(!session.isReady) }
+                if let choice {
+                    Button("采用…") { actions.resolve(change, using: choice) }.controlSize(.small).disabled(!session.isReady)
+                        .accessibilityLabel("整份采用" + title)
+                }
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             Divider()
@@ -332,7 +399,7 @@ public struct GitLogView: View {
             if let problem = model.problem ?? model.session.problem {
                 Button(action: model.retry) { Image(systemName: "arrow.clockwise") }
                 .accessibilityLabel("重新读取提交").help("重新读取提交")
-                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).lineLimit(1).help(problem)
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.primary).lineLimit(1).help(problem)
             }
         }
         .labelsHidden().controlSize(.small).padding(.horizontal, 10).padding(.vertical, 6)
@@ -366,19 +433,26 @@ public struct GitLogView: View {
             if let file = model.file {
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        PathHeader(change: file, state: model.diff, panel: model.panel)
+                        let from = model.parent.map { String($0.prefix(8)) } ?? "空树"
+                        let to = String((model.selection ?? "").prefix(8))
+                        PathHeader(change: file, state: model.diff, panel: model.panel, versions: "\(from) → \(to)")
                         Button("关闭差异", systemImage: "xmark") { model.select(nil as GitFileChange?) }
                             .labelStyle(.iconOnly).buttonStyle(.borderless).padding(.trailing, 10)
                     }
                     Divider()
                     DiffStateView(state: model.diff, identity: "\(model.selection ?? "")\(model.parent ?? "")\(file.path)", emptyText: "没有内容",
-                                  position: model.position, retry: { model.select(file) }) {
+                                  position: model.position, onOpenLine: historicalLine(file), retry: { model.select(file) }) {
                         model.select(file, limit: 64 << 20)
                     }
                 }
                 .frame(minHeight: 120, idealHeight: 260)
             }
         }
+    }
+
+    private func historicalLine(_ file: GitFileChange) -> ((GitDiff.Line) -> Void)? {
+        guard let panel = model.panel, let content = model.diff.content else { return nil }
+        return { panel.openReviewLine($0, in: file, content: content, historical: true) }
     }
 
     private var branches: some View {

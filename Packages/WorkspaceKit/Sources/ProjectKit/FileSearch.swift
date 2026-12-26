@@ -128,7 +128,11 @@ struct FileQuery: Sendable {
     public var query = "" { didSet { if query != oldValue { reset() } } }
     public var includeIgnored = false { didSet { if includeIgnored != oldValue { attach() } } }
     public private(set) var results: [FileMatch] = []
-    public private(set) var selected: FileMatch?
+    public private(set) var selected: FileMatch? {
+        didSet { if selected != oldValue { previewSelection() } }
+    }
+    public private(set) var preview: FilePreview?
+    @ObservationIgnored private var previewTask: Task<Void, Never>?
     public private(set) var status = ""
     public private(set) var searching = false
     public private(set) var missing: Set<String> = []
@@ -145,10 +149,10 @@ struct FileQuery: Sendable {
     public init(session: ProjectSession) {
         self.session = session
         index = session.fileIndex
-        attach()
+        attach(initial: true)
     }
 
-    private func attach() {
+    private func attach(initial: Bool = false) {
         index.remove(id)
         if includeIgnored {
             index = ProjectFileIndex(root: session.path)
@@ -159,10 +163,34 @@ struct FileQuery: Sendable {
             index = session.fileIndex
         }
         index.observe(id) { [weak self] in self?.refresh() }
-        reset()
+        // 最近记录是直接可用的目标。没有最近记录时，先让查询框获得焦点，
+        // 再排版缓存中的默认文件列表。若用户已经输入，reset 会取消这次填充。
+        if initial, !isRecent, !index.listing.entries.isEmpty {
+            searching = true
+            task = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                apply(index.listing.entries.prefix(limit + 1).map { FileMatch(path: $0.path, line: nil) })
+            }
+        } else { reset() }
+    }
+
+    /// 只在输入或明确移动选中项后预览。打开空查询不会读取最近文件的内容。
+    private func previewSelection() {
+        previewTask?.cancel()
+        preview = nil
+        guard let selected, manual != nil || !query.isEmpty else { return }
+        previewTask = Task { [weak self, root = session.path] in
+            do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+            let work = Task.detached(priority: .userInitiated) { FilePreview.read(selected, root: root) }
+            let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard !Task.isCancelled, self?.selected == selected else { return }
+            self?.preview = result
+        }
     }
 
     public func close() {
+        previewTask?.cancel()
+        preview = nil
         task?.cancel()
         validation?.cancel()
         index.remove(id)
@@ -170,14 +198,15 @@ struct FileQuery: Sendable {
         onChange = nil
     }
 
-    public func retry() { onChange?(); index.rebuild() }
+    public func retry() { onChange?(); previewSelection(); index.rebuild() }
     public func showMore() { limit += 100; refresh() }
     public func remove(_ path: String? = nil) { session.removeRecent(path); reset() }
     public func move(_ delta: Int) {
         guard !results.isEmpty else { return }
         let current = results.firstIndex(where: { $0.id == selected?.id }) ?? 0
-        selected = results[min(max(0, current + delta), results.count - 1)]
-        manual = selected?.id
+        let next = results[min(max(0, current + delta), results.count - 1)]
+        manual = next.id
+        selected = next
         onChange?()
     }
 
@@ -232,6 +261,7 @@ struct FileQuery: Sendable {
         if manual != nil && selected == nil { notes.append("所选文件已失效，请重新选择") }
         else if isRecent { notes.append("最近打开") }
         else if query.isEmpty { notes.append("输入文件名、相对路径或 文件名:行号") }
+        else if !results.isEmpty { notes.append(hasMore ? "前 \(limit) 个文件" : "\(results.count) 个文件") }
         if index.scanning { notes.append("正在建立文件清单…") }
         else if let error = index.listing.failure { notes.append(error) }
         else if results.isEmpty { notes.append(query.isEmpty ? "目录内没有可查找的文件" : "没有匹配，试试缩短路径") }

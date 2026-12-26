@@ -68,13 +68,19 @@ import WorkspaceCore
             desk.showFileSearch = { _ = palette.make($0) }
             desk.onLayoutChange = { palette.checkOrigin() }
             projects.open(box.project.path)
+            projects.current?.select(.terminal)
             let panel = try #require(panels(desk).first), terminal = try #require(panel.terminal)
-            let window = try #require(panel.view.window), pidBefore = try #require(pid(panel))
+            let window = try #require(panel.view.window as? ClickTrackingWindow), pidBefore = try #require(pid(panel))
             window.layoutIfNeeded()
             terminal.session.send("cd 源码; echo 检查$((6*7)); sleep 300\n")
             try await wait { terminal.session.text.contains("检查42") && terminal.session.foregroundProgram == "sleep" }
             #expect(window.makeFirstResponder(terminal.focusView))
             let original = window.firstResponder
+            #expect(!window.mouseButtonDown())
+            window.mouseButtonDown = { true }
+            for i in 0..<4 { window.sendEvent(try shift(i % 2 == 0, Double(i) * 0.05)) }
+            #expect(palette.panel == nil && window.firstResponder === original)
+            window.mouseButtonDown = { false }
             for i in 0..<4 { window.sendEvent(try shift(i % 2 == 0, 1 + Double(i) * 0.05)) }
             let first = try #require(palette.panel)
             let field = try #require(first.initialFirstResponder as? NSTextField)
@@ -202,6 +208,7 @@ import WorkspaceCore
             let palette = FilePalette(projects: projects)
             desk.showFileSearch = { _ = palette.make($0) }
             projects.open(box.project.path)
+            projects.current?.select(.terminal)
             let panel = try #require(panels(desk).first), terminal = try #require(panel.terminal)
             let window = try #require(panel.view.window)
             window.layoutIfNeeded()
@@ -252,6 +259,7 @@ import WorkspaceCore
             let palette = FilePalette(projects: projects)
             desk.showFileSearch = { _ = palette.make($0) }
             projects.open(box.project.path)
+            projects.current?.select(.terminal)
             let first = try #require(panels(desk).first)
             let window = try #require(first.view.window)
             let terminal = try #require(first.terminal?.session.view)
@@ -290,6 +298,7 @@ import WorkspaceCore
             workbench.restore()
             #expect(coordinator.current == nil)
             #expect(coordinator.open(box.project.path) && !coordinator.open(box.root.path + "/没有"))
+            coordinator.current?.select(.terminal)
             let panel = try #require(panels(workbench).first), terminal = try #require(panel.terminal), model = panel.model
             try await wait { model.availableViews.count == 3 }
             let before = try #require(pid(panel)), view = terminal.view
@@ -335,6 +344,9 @@ import WorkspaceCore
             coordinator.open(box.project.path, reuses: false)
             var (first, second) = (panels(workbench)[0], panels(workbench)[1])
             let session = first.model.session
+            #expect(first.terminal == nil && second.terminal == nil)
+            first.model.select(.terminal)
+            second.model.select(.terminal)
             #expect(second.model.session === session && pid(first) != nil && pid(second) != nil && pid(first) != pid(second))
             session.trust()
             try await wait { session.status?.changes.count == 1 }

@@ -53,6 +53,12 @@ import Testing
             let index = try await repo.diff(staged, source: .workingTree), work = try await repo.diff(unstaged, source: .workingTree)
             #expect(index.lines.filter { $0.kind == .added }.map(\.text) == ["one"])
             #expect(work.lines.filter { $0.kind == .added }.map(\.text) == ["three"])
+            let baseID = try #require(index.oldBlob)
+            let stagedID = try #require(index.newBlob)
+            #expect(work.oldBlob == stagedID)
+            #expect(try await repo.reviewBlob(baseID) == Data("1\n2\n3\n".utf8))
+            #expect(try await repo.reviewBlob(stagedID) == Data("one\n2\n3\n".utf8))
+            #expect(try await repo.reviewBlob("-p") == nil)
             for change in status.changes where change.area != .staged {
                 let diff = try await repo.diff(change, source: .workingTree)
                 #expect(!diff.lines.isEmpty, "\(change.path)")
@@ -174,6 +180,11 @@ import Testing
             let change = try #require(try await repo.status().changes.first)
             let diff = try await repo.diff(change, source: .workingTree, limit: 65536)
             #expect(diff.isTruncated && diff.lines.count > 1000 && diff.lines.count < 10_000)
+            let preview = try await repo.diff(change, source: .workingTree)
+            #expect(preview.isTruncated && preview.lines.count == 12_000)
+            let expanded = try await repo.diff(change, source: .workingTree, limit: 64 << 20)
+            #expect(expanded.isTruncated && expanded.lines.count == 120_000)
+            #expect(expanded.lines.last?.new == 119_999 && expanded.lines.last?.text == "line 119998")
             let task = Task { try await repo.diff(change, source: .workingTree, limit: 64 << 20) }
             task.cancel()
             await #expect(throws: CancellationError.self) { try await task.value }

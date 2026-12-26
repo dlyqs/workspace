@@ -76,6 +76,26 @@ public struct MarkdownSource: Sendable {
         }))
     }
 
+    /// 在后台定位未改动的正文行。重复内容交给标题和原来的段内偏移处理。
+    public func relocatedLine(_ line: Int, from old: MarkdownSource) -> Int {
+        let fallback = Int(Self.relocate(Double(line), from: old.headings, to: headings))
+        guard line > 1, !Task.isCancelled else { return fallback }
+        var rest = old.text.utf8[...]
+        for _ in 1..<line {
+            guard let lf = rest.firstIndex(of: 10), !Task.isCancelled else { return fallback }
+            rest = rest[rest.index(after: lf)...]
+        }
+        let row = rest.prefix(4097).prefix { $0 != 10 }
+        guard !row.isEmpty, row.count <= 4096 else { return fallback }
+        let needle = String(decoding: row, as: UTF8.self)
+        guard !needle.trimmingCharacters(in: .whitespaces).isEmpty else { return fallback }
+        let source = "\n" + text + "\n"
+        let pattern = "\n" + needle + "\n"
+        guard let range = source.range(of: pattern, options: .literal),
+              source.range(of: pattern, options: [.literal, .backwards]) == range, !Task.isCancelled else { return fallback }
+        return 1 + source[..<range.lowerBound].utf8.count(where: { $0 == 10 })
+    }
+
     /// 文件在外部修改后，按最近的标题找到原来的阅读位置。
     public static func relocate(_ line: Double, from old: [MarkdownHeading], to new: [MarkdownHeading]) -> Double {
         guard let current = old.lastIndex(where: { Double($0.line) <= line }) else { return line }
@@ -109,7 +129,14 @@ enum CMark {
         }
         var text = text
         text.withUTF8 { bytes in
-            bytes.withMemoryRebound(to: CChar.self) { cmark_parser_feed(parser, $0.baseAddress, $0.count) }
+            bytes.withMemoryRebound(to: CChar.self) { buffer in
+                guard let base = buffer.baseAddress else { return }
+                let chunk = 64 << 10
+                for offset in stride(from: 0, to: buffer.count, by: chunk) {
+                    if Task.isCancelled { break }
+                    cmark_parser_feed(parser, base + offset, min(chunk, buffer.count - offset))
+                }
+            }
         }
         let root = cmark_parser_finish(parser)!
         defer { cmark_node_free(root) }
@@ -120,7 +147,7 @@ enum CMark {
     static func walk(_ root: Node, _ body: (cmark_event_type, Node) -> Bool) {
         let iterator = cmark_iter_new(root)
         defer { cmark_iter_free(iterator) }
-        while true {
+        while !Task.isCancelled {
             let event = cmark_iter_next(iterator)
             if event == CMARK_EVENT_DONE { return }
             guard let node = cmark_iter_get_node(iterator), body(event, node) else { return }

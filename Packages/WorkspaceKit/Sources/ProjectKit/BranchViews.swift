@@ -17,7 +17,10 @@ public struct BranchMenu: View {
         let filter = model.branchFilter.trimmingCharacters(in: .whitespaces)
         let local = refs(.local, filter), remote = refs(.remote, filter)
         VStack(alignment: .leading, spacing: 8) {
-            Text(heading).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            Label(heading, systemImage: "arrow.triangle.branch").fontWeight(.medium)
+                .lineLimit(2).truncationMode(.middle).help(heading)
+            Text(GitText.syncStatus(session)).font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if session.isTrusted {
                 HStack {
                     Button("获取") { run(actions.fetch) }.disabled(!session.isReady || session.snapshot.remotes.isEmpty)
@@ -45,9 +48,9 @@ public struct BranchMenu: View {
     }
 
     private var heading: String {
-        guard let ref = session.snapshot.currentRef else { return session.name }
-        let upstream = ref.upstream.map { " → \($0.replacing("refs/remotes/", with: "", maxReplacements: 1))，领先 \(ref.ahead)，落后 \(ref.behind)" } ?? "，没有上游"
-        return "\(session.name)：\(ref.shortName)\(upstream)"
+        let branch = GitText.branch(session.snapshot)
+        guard let upstream = session.snapshot.currentRef?.upstream else { return "\(branch) · 未设置上游" }
+        return "\(branch) → \(GitText.upstreamName(upstream))"
     }
 
     private func refs(_ kind: GitRef.Kind, _ filter: String) -> [GitRef] {
@@ -91,12 +94,24 @@ public struct OperationPromptView: View {
     @Bindable var prompt: OperationPrompt
     let dismiss: () -> Void
 
-    public init(prompt: OperationPrompt, dismiss: @escaping () -> Void) {
+    let available: CGSize
+
+    public init(prompt: OperationPrompt, available: CGSize = CGSize(width: 900, height: 580), dismiss: @escaping () -> Void) {
         self.prompt = prompt
+        self.available = available
         self.dismiss = dismiss
     }
 
     public var body: some View {
+        if let review = prompt.review {
+            CommitReviewView(review: review, prompt: prompt, dismiss: dismiss)
+                .frame(width: min(900, max(340, available.width)), height: min(580, max(400, available.height)))
+        } else {
+            standard
+        }
+    }
+
+    private var standard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(prompt.title).font(.headline).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
@@ -145,6 +160,6 @@ public struct OperationPromptView: View {
                 }
             }
         }
-        .padding(20).frame(width: 440)
+        .padding(20).frame(width: min(440, max(340, available.width)))
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import TerminalKit
 import WorkbenchKit
 
 @MainActor
@@ -76,6 +77,10 @@ enum MainMenu {
             find("查找上一个", .previous, "g", [.command, .shift]),
         ])
         _ = add("显示", [
+            command("显示窗口侧栏", #selector(WorkbenchController.toggleSidebar(_:))),
+            command("使用横向标签栏", #selector(WorkbenchController.toggleHorizontalTabs(_:))),
+            command("无窗口可恢复时显示启动页", #selector(WorkbenchController.toggleStart(_:))),
+            .separator(),
             command("回到上一个面板", #selector(WorkbenchController.previousPanel(_:)), "p", [.option, .command]),
             command("全部标签", #selector(WorkbenchController.allTabs(_:))),
             command("面板菜单", #selector(WorkbenchController.panelMenu(_:))),
@@ -89,6 +94,11 @@ enum MainMenu {
             project("Git", #selector(ProjectCommands.showGit(_:)), "3", [.command, .option]),
             project("定位当前文件", #selector(ProjectCommands.locateFile(_:)), "j", [.command, .shift]),
             project("切换 Markdown 阅读、源码与并排", #selector(ProjectCommands.cycleMarkdown(_:)), "m", [.command, .shift]),
+            .separator(),
+            item("放大终端字号", #selector(WorkspaceTerminalView.increaseTerminalFont(_:)), "="),
+            item("缩小终端字号", #selector(WorkspaceTerminalView.decreaseTerminalFont(_:)), "-"),
+            item("还原终端字号", #selector(WorkspaceTerminalView.resetTerminalFont(_:)), "0"),
+            item("回到最新输出", #selector(WorkspaceTerminalView.returnToLatest(_:))),
             .separator(),
             command("向右分屏", #selector(WorkbenchController.splitRight(_:)), "d"),
             command("向下分屏", #selector(WorkbenchController.splitDown(_:)), "d", [.command, .shift]),

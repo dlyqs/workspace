@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var projects = ProjectCoordinator(library: ProjectLibrary(paths: paths), workbench: { [unowned self] in workbench })
     private lazy var launcher = Launcher(servers: library, projects: projects, workbench: { [unowned self] in workbench })
     private lazy var search = SearchPalette(launcher: launcher)
-    private lazy var files = FilePalette(projects: projects)
+    private var files: FilePalette { search.files }
     private lazy var projectCommands = ProjectCommands(coordinator: projects)
 
     /// 通过打开文件启动时，文件先于布局恢复送达。
@@ -30,7 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MainMenu.make(workbench: workbench, projects: projectCommands)
         launcher.navigationMenu = NSApp.mainMenu
         LaunchTimeline.mark("程序就绪")
-        workbench.restore()
+        launcher.installNavigation()
+        let targets = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
+        workbench.restore(allowStart: pendingDocuments?.isEmpty == true && targets.isEmpty)
         NSApp.activate()
         LaunchTimeline.mark("窗口就绪")
         LaunchTimeline.markFirstTerminal(in: workbench)
@@ -115,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case let .terminal(directory): directory.map { ($0 as NSString).lastPathComponent } ?? "终端"
         case .accounts: "账号"
         case .blank: "新面板"
-        case let .ssh(id): library.profile(id)?.name ?? "服务器"
+        case let .ssh(id): library.profile(id)?.displayName ?? "服务器"
         case let .project(pane): (pane.path as NSString).lastPathComponent
         }
     }

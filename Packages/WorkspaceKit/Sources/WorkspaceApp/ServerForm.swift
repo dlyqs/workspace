@@ -26,7 +26,7 @@ final class SSHProfileDraft: Identifiable {
         self.finish = finish
         isNew = original == nil
         id = original?.id ?? UUID()
-        name = original?.name ?? ""
+        name = original?.name == original?.host ? "" : original?.name ?? ""
         host = original?.host ?? ""
         port = original?.port.map(String.init) ?? ""
         user = original?.user ?? ""
@@ -38,21 +38,26 @@ final class SSHProfileDraft: Identifiable {
     }
 
     func save() {
+        guard !isSaving else { return }
+        error = nil
         let host = host.trimmingCharacters(in: .whitespaces), user = user.trimmingCharacters(in: .whitespaces)
         let portText = port.trimmingCharacters(in: .whitespaces)
-        guard portText.isEmpty || Int(portText) != nil else { error = "端口应为 1 到 65535 的数字"; return }
+        guard portText.isEmpty || Int(portText).map({ (1...65535).contains($0) }) == true else { error = "端口应为 1 到 65535 的数字"; return }
         let authentication: SSHProfile.Authentication = switch method {
         case .password: .password
         case .key: .key(path: keyPath)
         case .agent: .agent
         }
-        let profile = SSHProfile(id: id, name: name.isEmpty ? host : name, host: host,
+        let alias = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = SSHProfile(id: id, name: alias.isEmpty ? host : alias, host: host,
                                  port: Int(portText), user: user.isEmpty ? nil : user, authentication: authentication)
         isSaving = true
+        let secret = method == .password ? password : nil
         Task {
             defer { isSaving = false }
             do {
-                try await library.save(profile, password: method == .password ? password : nil)
+                try await library.save(profile, password: secret)
+                password = ""
                 finish()
             } catch let problem as SSHProfile.Problem {
                 self.error = switch problem {
@@ -76,7 +81,9 @@ struct SSHProfileForm: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                TextField("名称", text: $draft.name, prompt: Text("可选"))
+                Section(draft.isNew ? "添加服务器" : "编辑服务器") {
+                    TextField("别名", text: $draft.name, prompt: Text("列表中显示，留空则使用短编号"))
+                }
                 TextField("主机", text: $draft.host, prompt: Text("地址或 SSH 配置别名"))
                 TextField("端口", text: $draft.port, prompt: Text("默认 22"))
                 TextField("用户", text: $draft.user, prompt: Text("默认采用 SSH 配置"))
@@ -86,7 +93,8 @@ struct SSHProfileForm: View {
                     Text("ssh-agent").tag(SSHProfileDraft.Method.agent)
                 }
                 if draft.method == .password {
-                    SecureField("密码", text: $draft.password, prompt: Text(draft.isNew ? "留空则每次询问" : "留空则保持不变"))
+                    SecureField("密码", text: $draft.password, prompt: Text(draft.isNew ? "留空则每次询问" : "目标不变时留空可保留"))
+                    Text("填入的密码会存入本机钥匙串，仅供该连接目标使用。").font(.callout).foregroundStyle(.secondary)
                 }
                 if draft.method == .key {
                     HStack {
@@ -94,17 +102,24 @@ struct SSHProfileForm: View {
                         Button("选择") { chooseKey() }
                     }
                 }
-                if let error = draft.error { Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
             }
             .formStyle(.grouped)
-            HStack {
-                Spacer()
-                Button("取消") { draft.finish() }.keyboardShortcut(.cancelAction)
-                Button("保存") { draft.save() }.keyboardShortcut(.defaultAction).disabled(draft.host.isEmpty || draft.isSaving)
+            .disabled(draft.isSaving)
+            if let error = draft.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20)
+            }
+            HStack(spacing: 12) {
+                if draft.isSaving { ProgressView().controlSize(.small) }
+                Text(draft.isSaving ? "正在保存配置" : "保存后需手动连接").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("取消") { draft.finish() }.keyboardShortcut(.cancelAction).disabled(draft.isSaving).fixedSize()
+                Button("保存") { draft.save() }.keyboardShortcut(.defaultAction).disabled(draft.host.isEmpty || draft.isSaving).fixedSize()
             }
             .padding()
         }
-        .frame(width: 440)
+        .frame(width: 440, height: 420)
     }
 
     private func chooseKey() {

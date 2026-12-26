@@ -27,6 +27,11 @@ public struct SSHProfile: Codable, Equatable, Identifiable, Sendable {
         self.authentication = authentication
     }
 
+    /// 旧配置留空别名时会将主机写入名称。列表改用可区分的短编号。
+    public var displayName: String {
+        name.isEmpty || name == host ? "服务器 · " + id.uuidString.prefix(6) : name
+    }
+
     public enum Problem: Error, Equatable {
         case host, port, user, keyPath
     }

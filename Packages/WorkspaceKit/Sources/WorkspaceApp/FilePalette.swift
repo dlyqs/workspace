@@ -64,6 +64,7 @@ extension ProjectCoordinator {
     var message: String?
     var destination = ""
     var confirmingClear = false
+    var filters = false
 }
 
 /// 只在确认成功后才切换面板。父窗口的响应者、选区和布局在匹配期间保持不动。
@@ -75,6 +76,8 @@ extension ProjectCoordinator {
     private(set) var textSearch: TextSearch?
     private weak var attached: ProjectWindowModel?
     private var findingText = false
+    weak var opened: SearchPalette?
+    private var options = TextQuery()
     private(set) var proposedRoot: String?
     private var origin: (window: UUID, tab: UUID, panel: UUID)?
     private weak var parent: NSWindow?
@@ -86,6 +89,7 @@ extension ProjectCoordinator {
     private weak var source: (any PanelContent)?
     private weak var responder: NSResponder?
     private var request: Task<Void, Never>?
+    private var progress: Task<Void, Never>?
     private var field: NSTextField?
     private var presents = false
 
@@ -93,9 +97,9 @@ extension ProjectCoordinator {
 
     func toggle(_ id: UUID, text: Bool = false) {
         if panel != nil {
-            let same = findingText == text
-            close()
-            if same { return }
+            if findingText == text { close() }
+            else { switchScope(text ? .text : .files) }
+            return
         }
         guard let panel = make(id, text: text) else { return }
         presents = true
@@ -122,8 +126,11 @@ extension ProjectCoordinator {
             let title = (text ? "查找正文 · " : "查找文件 · ") + projects.searchTitle(session)
             feedback.destination = projects.fileDestination(id)?.title ?? ""
             feedback.message = nil
-            let field = NSTextField()
-            field.delegate = self
+            let query = seed ?? textSearch?.query ?? TextQuery()
+            options = query
+            feedback.filters = query.includeIgnored || (text && (query.caseSensitive || query.wholeWord ||
+                !query.directory.isEmpty || !query.extensions.isEmpty))
+            let placeholder: String
             let list: NSView
             if text {
                 let search = textSearch ?? TextSearch(session: session)
@@ -133,9 +140,7 @@ extension ProjectCoordinator {
                 search.showResults = { [weak self] in self?.reopen() }
                 search.openSelected = { [weak self] in self?.confirmText() }
                 if let seed { search.query = seed }
-                created = PalettePanel(title: title, size: NSSize(width: 700, height: 548))
-                field.placeholderString = "查找项目中的文字"
-                field.stringValue = search.query.term
+                placeholder = "查找项目中的文字"
                 let host = NSHostingView(rootView: TextResults(model: search, feedback: feedback))
                 host.sizingOptions = []
                 host.safeAreaRegions = []
@@ -144,8 +149,9 @@ extension ProjectCoordinator {
                 let search = FileSearch(session: session)
                 model = search
                 search.onChange = { [weak self] in self?.cancelRequest() }
-                created = PalettePanel(title: title, size: NSSize(width: 600, height: 440))
-                field.placeholderString = "文件名、相对路径或 文件名:行号"
+                search.includeIgnored = query.includeIgnored
+                search.query = query.term
+                placeholder = "文件名、相对路径或 文件名:行号"
                 let host = NSHostingView(rootView: FileResults(model: search, feedback: feedback,
                     switchToText: { [weak self] in self?.switchToText() },
                     confirm: { [weak self] in self?.confirm($0, newTab: $1) }))
@@ -153,41 +159,19 @@ extension ProjectCoordinator {
                 host.safeAreaRegions = []
                 list = host
             }
-            field.font = .systemFont(ofSize: 18)
-            field.isBordered = false
-            field.drawsBackground = false
-            field.focusRingType = .none
-            field.cell?.usesSingleLineMode = true
-            field.cell?.isScrollable = true
-            field.setAccessibilityLabel(title)
-            let heading = NSTextField(labelWithString: title)
-            heading.font = .systemFont(ofSize: 12, weight: .semibold)
-            heading.textColor = .secondaryLabelColor
-            heading.lineBreakMode = .byTruncatingMiddle
-            heading.toolTip = session.path
-            let content = NSVisualEffectView()
-            content.material = .popover
-            content.state = .active
-            for view in [heading, field, list] as [NSView] {
-                view.translatesAutoresizingMaskIntoConstraints = false
-                content.addSubview(view)
+            created = PalettePanel(title: title, size: PalettePanel.searchSize)
+            let content = SearchSurface(title: title, scope: text ? .text : .files, root: session.path,
+                                        placeholder: placeholder, query: query.term, list: list) { [weak self] in
+                self?.switchScope($0)
             }
-            NSLayoutConstraint.activate([
-                heading.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-                heading.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-                heading.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-                field.leadingAnchor.constraint(equalTo: heading.leadingAnchor), field.trailingAnchor.constraint(equalTo: heading.trailingAnchor),
-                field.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 8),
-                list.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 12),
-                list.leadingAnchor.constraint(equalTo: content.leadingAnchor), list.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                list.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            ])
+            content.field.delegate = self
             created.contentView = content
-            created.initialFirstResponder = field
-            self.field = field
+            created.initialFirstResponder = content.field
+            field = content.field
         } else if let terminal = source as? TerminalPanel, let directory = terminal.currentDirectory {
             let root = ProjectCoordinator.repositoryRoot(directory) ?? directory
             proposedRoot = root
+            options = seed ?? TextQuery()
             created = PalettePanel(title: "作为项目打开后查找", size: NSSize(width: 480, height: 174))
             let content = NSHostingView(rootView: VStack(alignment: .leading, spacing: 12) {
                 Text("作为项目打开后查找").font(.headline)
@@ -232,24 +216,43 @@ extension ProjectCoordinator {
 
     func convert() {
         guard valid, let id = origin?.panel, let root = proposedRoot else { return close(restore: false) }
-        let display = presents, text = findingText
+        let display = presents, text = findingText, seed = options
         close()
         projects.convertToProject(id, root: root)
         guard projects.workbench().content(id) is ProjectPanel else { return }
-        if display { toggle(id, text: text) } else { _ = make(id, text: text) }
+        show(id, scope: text ? .text : .files, term: seed.term, display: display)
     }
 
-    func switchToText() {
-        guard valid, let id = origin?.panel, let model, !model.searching, !model.query.isEmpty,
-              model.results.isEmpty, (field?.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+    func show(_ id: UUID, scope: SearchScope, term: String, display: Bool) {
         var seed = TextQuery()
-        seed.term = model.query
-        seed.includeIgnored = model.includeIgnored
-        let display = presents
-        close()
-        if let created = make(id, text: true, seed: seed), display {
+        seed.term = term
+        if let created = make(id, text: scope == .text, seed: seed), display {
             presents = true
             created.present(over: parent)
+        }
+    }
+
+    func switchToText() { switchScope(.text) }
+
+    func switchScope(_ scope: SearchScope) {
+        guard valid, panel != nil, let id = origin?.panel,
+              (panel?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+        var seed = textSearch?.query ?? options
+        if let model {
+            seed.term = model.query
+            seed.includeIgnored = model.includeIgnored
+        }
+        let display = presents
+        if scope == .opened {
+            guard let opened else { return }
+            close()
+            opened.showOpened(query: seed.term, display: display)
+        } else if findingText != (scope == .text) {
+            close()
+            if let created = make(id, text: scope == .text, seed: seed), display {
+                presents = true
+                created.present(over: parent)
+            }
         }
     }
 
@@ -259,6 +262,8 @@ extension ProjectCoordinator {
     }
 
     private func cancelRequest() {
+        progress?.cancel()
+        progress = nil
         request?.cancel()
         request = nil
         feedback.message = nil
@@ -270,10 +275,10 @@ extension ProjectCoordinator {
         prepare(root: model.session.path, newTab: newTab) { try FileOpening.prepare(item, root: $0) }
     }
 
-    func confirmText() {
+    func confirmText(newTab: Bool = false) {
         guard let textSearch, let hit = textSearch.selected else { return }
         let query = textSearch.query
-        prepare(root: textSearch.session.path, newTab: false) { try hit.prepare(root: $0, query: query) }
+        prepare(root: textSearch.session.path, newTab: newTab) { try hit.prepare(root: $0, query: query) }
     }
 
     private func prepare(root: String, newTab: Bool, read: @escaping @Sendable (String) throws -> FileOpening) {
@@ -286,12 +291,17 @@ extension ProjectCoordinator {
             return
         }
         cancelRequest()
-        feedback.message = "正在读取文件…"
+        progress = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            self?.feedback.message = "正在读取文件…"
+        }
         let originalFile = projects.current?.file
         request = Task { [weak self] in
             let load = Task.detached(priority: .userInitiated) { try read(root) }
             let result = await withTaskCancellationHandler { await load.result } onCancel: { load.cancel() }
             guard let self, !Task.isCancelled else { return }
+            progress?.cancel()
+            feedback.message = nil
             guard valid else { return close(restore: false) }
             if panel == nil && (projects.current?.view != .files || projects.current?.file != originalFile) { return }
             guard projects.fileDestination(id, newTab: newTab) == target else {
@@ -362,11 +372,12 @@ extension ProjectCoordinator {
         proposedRoot = nil
         presents = false
         findingText = false
+        options = TextQuery()
     }
 
     func windowDidResignKey(_ notification: Notification) { close(restore: false) }
     func controlTextDidChange(_ notification: Notification) {
-        if let field, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+        if let field, field === notification.object as? NSTextField, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
             model?.query = field.stringValue
             textSearch?.query.term = field.stringValue
         }
@@ -384,16 +395,17 @@ extension ProjectCoordinator {
         guard flags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
         if flags == .command && ["\r", "\u{3}"].contains(key) {
             if let item = model?.selected { confirm(item, newTab: true) }
+            else if textSearch != nil { confirmText(newTab: true) }
             return true
         }
         guard !["x", "c", "v", "a", "z", "q", "h"].contains(key) else { return false }
-        if key == "f", flags == [.shift, .command], let model, !model.searching, model.results.isEmpty, !model.query.isEmpty {
-            switchToText()
+        if let scope = SearchScope.shortcut(event) {
+            if scope == (findingText ? .text : .files) { close() }
+            else { switchScope(scope) }
             return true
         }
-        let same = findingText ? key == "f" && flags == [.shift, .command] : key == "o" && flags == [.option, .command]
         close()
-        return same
+        return false
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
@@ -444,9 +456,12 @@ private struct FileResults: View {
                         .help("只清空此项目的最近文件记录")
                 }
                 Button("刷新") { model.retry() }
-                Toggle("包含已忽略", isOn: $model.includeIgnored)
-                    .help("默认跳过依赖与构建目录，可信 Git 项目还排除忽略项。勾选后遍历项目，始终排除 .git、链接与非普通文件。")
+                FilterButton(feedback: feedback, active: model.includeIgnored)
             }.font(.callout).controlSize(.small).padding(.horizontal, 14).padding(.vertical, 8)
+            if feedback.filters {
+                IgnoredFilter(included: $model.includeIgnored)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 8)
+            }
             if feedback.confirmingClear && model.isRecent {
                 HStack {
                     Text("清空“\(model.session.name)”的最近文件记录？磁盘文件不受影响。")
@@ -470,11 +485,19 @@ private struct FileResults: View {
                 }.onChange(of: model.selected?.id) { _, id in if let id { proxy.scrollTo(id) } }
             }
             Divider()
-            VStack(alignment: .leading, spacing: 4) {
-                if let message = feedback.message { Text(message).font(.callout).foregroundStyle(.primary) }
-                Text("↑↓ 选择　↩ " + feedback.destination + "　⌘↩ 新标签页　Esc 取消")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 10)
+            if let item = model.selected, let preview = model.preview {
+                switch preview {
+                case let .lines(previous, current, next):
+                    SearchContext(path: item.path, line: item.line ?? 1, previous: previous,
+                                  current: Text(verbatim: current.isEmpty ? "（空行）" : current), next: next)
+                case let .message(note):
+                    Text(note).font(.callout).foregroundStyle(.secondary).padding(12)
+                }
+                Divider()
+            }
+            SearchFooter(feedback: feedback, canOpen: model.selected.map { !model.missing.contains($0.path) } ?? false) {
+                if let item = model.selected { confirm(item, false) }
+            }
         }
     }
 

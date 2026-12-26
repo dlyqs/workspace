@@ -66,6 +66,33 @@ final class PanelHeader: NSView, NSDraggingSource {
         }
     }
 
+    private var tools: RegionPicker?
+    var global = false {
+        didSet {
+            titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+            let picker = RegionPicker()
+            picker.select = { [weak self] in self?.views?.select($0) }
+            addSubview(picker)
+            tools = picker
+            segments.isHidden = true
+            branchButton.font = .systemFont(ofSize: 12)
+            searchButton.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: "在项目中查找文件")
+        }
+    }
+    var localOnly = false { didSet { if oldValue != localOnly { presentation = nil; arrange() } } }
+    private struct Presentation: Equatable {
+        var title, symbol: String
+        var status, action: String?
+        var level: PanelStatus.Level?
+        var available: [ProjectView]?
+        var current: ProjectView?
+        var visible: Set<ProjectView>?
+        var pinned: Bool?
+        var layout: ProjectArrangement?
+        var layouts: [ProjectArrangement]?
+        var branch: String?
+    }
+    private var presentation: Presentation?
     var panelID = UUID()
     var onZoom: (() -> Void)?
     var onFindFile: (() -> Void)?
@@ -108,7 +135,7 @@ final class PanelHeader: NSView, NSDraggingSource {
         areaLabel.textColor = .labelColor
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.textColor = .labelColor
         icon.contentTintColor = .secondaryLabelColor
         pinIcon.contentTintColor = .secondaryLabelColor
         pinIcon.symbolConfiguration = .init(pointSize: 10, weight: .regular)
@@ -162,40 +189,63 @@ final class PanelHeader: NSView, NSDraggingSource {
         return button
     }
 
-    func update(_ content: any PanelContent) {
+    func unbindActions(reset: Bool = false) {
+        if reset { presentation = nil }
+        views = nil
+        status = nil
+    }
+
+    func update(_ content: any PanelContent, title: String? = nil) {
         status = content.status
-        let previousLayout = views?.arrangement
+        let previousLayout = presentation?.layout
         views = content.views
-        icon.image = NSImage(systemSymbolName: content.symbol, accessibilityDescription: nil)
-        titleLabel.stringValue = content.title
-        titleLabel.toolTip = content.title
-        statusLabel.stringValue = status?.text ?? ""
-        statusLabel.toolTip = status?.text
-        statusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: status?.text)
-        statusIcon.toolTip = status?.text
-        statusIcon.contentTintColor = status?.level == .problem ? .systemRed : .systemOrange
-        actionButton.title = status?.action?.title ?? ""
+        let name = title ?? content.title
+        let next = Presentation(title: name, symbol: content.symbol, status: status?.text, action: status?.action?.title,
+                                level: status?.level, available: views?.available, current: views?.current, visible: views?.visible,
+                                pinned: views?.isPinned, layout: views?.arrangement, layouts: views?.layouts, branch: views?.branch)
+        // 即使文案相同，操作闭包也必须指向刚选中的面板。
+        guard presentation != next else { return }
+        if presentation?.symbol != next.symbol { icon.image = NSImage(systemSymbolName: next.symbol, accessibilityDescription: nil) }
+        presentation = next
+        closeButton.toolTip = "关闭面板“\(name)”（⌘W）"
+        if titleLabel.stringValue != name {
+            titleLabel.stringValue = name
+            titleLabel.toolTip = name
+        }
+        if statusLabel.toolTip != status?.text || actionButton.title != (status?.action?.title ?? "") {
+            statusLabel.stringValue = status?.text ?? ""
+            statusLabel.toolTip = status?.text
+            statusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: status?.text)
+            statusIcon.toolTip = status?.text
+            actionButton.title = status?.action?.title ?? ""
+        }
+        statusIcon.contentTintColor = status?.level == .problem ? .systemRed : .labelColor
         if let views {
-            if segments.segmentCount != views.available.count { segments.segmentCount = views.available.count }
             let also = views.available.filter { $0 != views.current && views.visible.contains($0) }
             let summary = "输入区域，\(views.current.title)" + (also.isEmpty ? "" : "，同时显示，" + also.map(\.title).joined(separator: "、"))
-            for (index, view) in views.available.enumerated() {
-                let label = also.contains(view) ? "· \(view.title)" : view.title
-                if segments.label(forSegment: index) != label { segments.setLabel(label, forSegment: index) }
-                let state = view == views.current ? "当前输入" : also.contains(view) ? "同时显示" : "切换到"
-                segments.setToolTip("\(state)\(view.title)（⌥⌘\(index + 1)）", forSegment: index)
-            }
             segments.setAccessibilityLabel(summary)
-            segments.selectedSegment = views.available.firstIndex(of: views.current) ?? -1
-            areaLabel.stringValue = views.current.title
+            if let tools {
+                tools.update(views)
+            } else if !localOnly {
+                if segments.segmentCount != views.available.count { segments.segmentCount = views.available.count }
+                for (index, view) in views.available.enumerated() {
+                    let label = also.contains(view) ? "· \(view.title)" : view.title
+                    if segments.label(forSegment: index) != label { segments.setLabel(label, forSegment: index) }
+                    let state = view == views.current ? "当前输入" : also.contains(view) ? "同时显示" : "切换到"
+                    segments.setToolTip("\(state)\(view.title)（⌥⌘\(index + 1)）", forSegment: index)
+                }
+                segments.selectedSegment = views.available.firstIndex(of: views.current) ?? -1
+            }
+            if areaLabel.stringValue != views.current.title { areaLabel.stringValue = views.current.title }
             areaLabel.toolTip = summary
-            viewsButton.title = views.current.title + (also.isEmpty ? "" : " +\(also.count)")
+            let label = views.current.title + (also.isEmpty ? "" : " +\(also.count)")
+            if viewsButton.title != label { viewsButton.title = label }
             viewsButton.setAccessibilityLabel("切换区域，" + summary)
             viewsButton.toolTip = summary
             layoutButton.toolTip = "布局，" + views.arrangement.title
             layoutButton.setAccessibilityLabel(layoutButton.toolTip)
             if previousLayout != views.arrangement { layoutButton.image = views.arrangement.icon }
-            branchButton.title = views.branch ?? ""
+            if branchButton.title != (views.branch ?? "") { branchButton.title = views.branch ?? "" }
             branchButton.setAccessibilityLabel(views.branch.map { "分支，\($0)" })
             branchButton.toolTip = views.branch.map { "分支：\($0)" }
             pinIcon.toolTip = "已固定为\(views.current.title)"
@@ -208,8 +258,8 @@ final class PanelHeader: NSView, NSDraggingSource {
         if isFocused != focused {
             focused = isFocused
             describePanel()
+            titleLabel.textColor = .labelColor
         }
-        titleLabel.textColor = isFocused ? .labelColor : .secondaryLabelColor
         let label = isZoomed ? "还原，已隐藏 \(hiddenCount) 个面板（⇧⌘↩）" : "放大面板（⇧⌘↩）"
         guard zoomButton.toolTip != label else { return }
         zoomButton.image = NSImage(systemSymbolName: isZoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", accessibilityDescription: label)
@@ -238,13 +288,13 @@ final class PanelHeader: NSView, NSDraggingSource {
             right -= width
             place(view, x: right, width: width, height: 22)
         }
-        trailing(closeButton, true)
+        trailing(closeButton, !global)
         let showSummary = zoomed && bounds.width >= 300
         zoomButton.imagePosition = showSummary ? .imageLeading : .imageOnly
-        trailing(zoomButton, fit.buttons, width: showSummary ? max(96, ceil(zoomButton.fittingSize.width) + 6) : 22)
+        trailing(zoomButton, fit.buttons && (!global || zoomed), width: showSummary ? max(96, ceil(zoomButton.fittingSize.width) + 6) : 22)
         trailing(menuButton, bounds.width >= 120)
-        trailing(layoutButton, !isPinned && views?.layouts.isEmpty == false && bounds.width >= 200)
-        trailing(searchButton, views != nil && bounds.width >= 240)
+        trailing(layoutButton, !localOnly && !isPinned && views?.layouts.isEmpty == false && bounds.width >= 200)
+        trailing(searchButton, !localOnly && views != nil && bounds.width >= (global ? 500 : 240))
 
         var items: [(view: NSView, width: CGFloat, height: CGFloat)] = []
         func middle(_ view: NSView, _ isShown: Bool, width: CGFloat? = nil, height: CGFloat = 20) {
@@ -252,17 +302,17 @@ final class PanelHeader: NSView, NSDraggingSource {
             if isShown { items.append((view, width ?? ceil(view.fittingSize.width), height)) }
         }
         // 极窄时用区域名称代替切换器，保留告警和菜单。
-        let compact = bounds.width < 270 || (showSummary && bounds.width < 370)
+        let compact = localOnly || bounds.width < (global ? 206 : 270) || (showSummary && bounds.width < 370)
         icon.isHidden = compact
         middle(areaLabel, views != nil && (compact || isPinned || !canSwitch), height: 16)
         middle(statusIcon, needsIcon, width: 14, height: 14)
         middle(pinIcon, isPinned && !compact, width: 12, height: 14)
-        middle(segments, canSwitch && !isPinned && fit.segments)
+        let selector: NSView = tools ?? segments
+        middle(selector, !localOnly && canSwitch && !isPinned && fit.segments, height: global ? 30 : 20)
         middle(viewsButton, canSwitch && !isPinned && !fit.segments && !compact)
-        middle(branchButton, views?.branch != nil && fit.branch, width: min(150, ceil(branchButton.fittingSize.width)))
+        middle(branchButton, !localOnly && views?.branch != nil && fit.branch, width: views?.branch == nil ? 0 : min(150, ceil(branchButton.fittingSize.width)))
         middle(actionButton, status?.action != nil)
-        let statusWidth = ceil(statusLabel.fittingSize.width)
-        middle(statusLabel, status != nil && fit.statusText, width: statusWidth, height: 14)
+        middle(statusLabel, status != nil && fit.statusText, height: 14)
 
         let gap: CGFloat = compact ? 4 : 6, start: CGFloat = compact ? 6 : 10 + 16 + gap, available = right - gap - start
         let titleWidth = ceil(titleLabel.fittingSize.width), least = min(titleWidth, bounds.width < 150 ? 16 : 36)
@@ -273,7 +323,7 @@ final class PanelHeader: NSView, NSDraggingSource {
         }
         while used() + least > available, let last = items.popLast() {
             last.view.isHidden = true
-            if last.view === segments || last.view === viewsButton {
+            if last.view === selector || last.view === viewsButton {
                 middle(areaLabel, true, height: 16)
             }
         }
@@ -284,10 +334,16 @@ final class PanelHeader: NSView, NSDraggingSource {
         place(icon, x: 10, width: 16, height: 16)
         let title = max(0, min(titleWidth, available - used()))
         place(titleLabel, x: start, width: title, height: 16)
+        if global, let branch = items.firstIndex(where: { $0.view === branchButton }), let tools = items.firstIndex(where: { $0.view === selector }) {
+            items.swapAt(branch, tools)
+        }
         var x = start + title + gap
         // 状态文字与其操作相邻，操作排在后面。
         if let action = items.firstIndex(where: { $0.view === actionButton }), let text = items.firstIndex(where: { $0.view === statusLabel }) { items.swapAt(action, text) }
         for item in items {
+            if global && item.view === selector && items.last?.view === selector {
+                x = max(x, min(right - item.width - gap, (bounds.width - item.width) / 2 + 42))
+            }
             place(item.view, x: x, width: item.width, height: item.height)
             x += item.width + gap
         }
@@ -340,6 +396,10 @@ final class PanelHeader: NSView, NSDraggingSource {
     // MARK: 拖动
 
     override func mouseDown(with event: NSEvent) {
+        if global && convert(event.locationInWindow, from: nil).x > titleLabel.frame.maxX {
+            window?.performDrag(with: event)
+            return
+        }
         pressed = event.locationInWindow
         if event.clickCount == 2 { pressed = nil; onZoom?() }
     }

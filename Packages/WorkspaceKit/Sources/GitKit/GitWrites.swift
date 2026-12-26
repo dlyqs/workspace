@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 同一仓库的写操作依次执行。多个工作树共用引用，因此按公共目录排队。
@@ -32,6 +33,7 @@ public enum GitWriteError: Error, Equatable, Sendable {
     /// 用户看到的内容已被外部改动，需要重新核对。
     case changed
     case nothingSelected
+    case ambiguousSelection
     /// 只选中了部分暂存文件的未暂存内容，提交会连带已暂存的部分。
     case partialSelection([String])
     /// 合并或变基期间只能提交全部已暂存内容。
@@ -66,6 +68,13 @@ public struct GitPushPlan: Equatable, Sendable {
     public var commits: [GitCommit]
     /// 用户核对时的分支位置。
     public var tip: String
+    let remoteTip: String?
+    let configuration: SHA256.Digest
+
+    public func sameDestination(as other: Self) -> Bool {
+        branch == other.branch && remote == other.remote && remoteBranch == other.remoteBranch
+            && remoteTip == other.remoteTip && setsUpstream == other.setsUpstream && configuration == other.configuration
+    }
 
     public var destination: String { "\(remote)/\(remoteBranch)" }
 }
@@ -76,7 +85,10 @@ public extension GitRepository {
 
     internal func exclusively<Result: Sendable>(_ body: @escaping @Sendable () async throws -> Result) async throws -> Result {
         precondition(isTrusted)
-        return try await GitWriteGate.shared(for: commonDirectory).run(body)
+        return try await GitWriteGate.shared(for: commonDirectory).run {
+            try await validateWrite()
+            return try await body()
+        }
     }
 
     @discardableResult
@@ -86,7 +98,7 @@ public extension GitRepository {
                              index: index, accepts: accepts, timeout: Self.writeLimit)
     }
 
-    private func write(_ arguments: [String], paths: [String], index: URL? = nil) async throws {
+    internal func write(_ arguments: [String], paths: [String], index: URL? = nil) async throws {
         guard !paths.isEmpty else { return }
         let input = Data(paths.flatMap { Array($0.utf8) + [0] })
         try await write(arguments + ["--pathspec-from-file=-", "--pathspec-file-nul"], input: input, literalPaths: true, index: index)
@@ -108,11 +120,11 @@ public extension GitRepository {
 
     /// 提交选中的条目。已暂存条目取暂存区内容，其余取工作树内容。
     /// 未选中的暂存内容（包括部分暂存）原样保留。
-    func commit(_ selection: [GitFileChange], message: String, expectedHead: String?) async throws -> GitCommitResult {
+    func commit(_ selection: [GitFileChange], message: String, expectedHead: String?, preview: GitCommitPreview? = nil) async throws -> GitCommitResult {
         try await exclusively {
             let status = try await status(), operation = GitOperation.read(gitDirectory)
             let selected = Set(selection)
-            guard status.head == expectedHead, selected.isSubset(of: status.changes) else { throw GitWriteError.changed }
+            guard !status.isTruncated, status.head == expectedHead, selected.isSubset(of: status.changes) else { throw GitWriteError.changed }
             guard status.changes(in: .conflicted).isEmpty else {
                 throw GitWriteError.unresolved(status.changes(in: .conflicted).map(\.path))
             }
@@ -122,6 +134,7 @@ public extension GitRepository {
             let input = Data(message.utf8)
             if kept.isEmpty, working.isEmpty {
                 guard !staged.isEmpty || operation?.kind == .merge else { throw GitWriteError.nothingSelected }
+                try await preview?.validateIndex(self, index: nil)
                 try await write(["commit", "-q", "-F", "-"], input: input)
                 return GitCommitResult(commit: try await head(), indexIsStale: false)
             }
@@ -138,9 +151,10 @@ public extension GitRepository {
                 try? FileManager.default.removeItem(at: index.appendingPathExtension("lock"))
             }
             let original = gitDirectory.appendingPathComponent("index")
+            let originalStamp = try GitWriteCheck.Stamp(original.path)
             if FileManager.default.fileExists(atPath: original.path) { try FileManager.default.copyItem(at: original, to: index) }
-            try await write(["reset", "-q"], paths: Array(keptPaths), index: index)
-            try await write(["add", "-A"], paths: working.flatMap(\.paths), index: index)
+            try await composeIndex(index, keptPaths: keptPaths, working: working)
+            try await preview?.validateIndex(self, index: index)
             try await write(["commit", "-q", "-F", "-"], input: input, index: index)
 
             // 提交已完成，此后的失败不能报告为提交失败。
@@ -149,6 +163,10 @@ public extension GitRepository {
                 // 钩子可能改动了提交内容，因此以实际提交的文件为准。
                 let committed = try await files(of: commit, parent: expectedHead).flatMap(\.paths)
                 let paths = Set(committed).union(selection.flatMap(\.paths)).subtracting(keptPaths)
+                // 真实索引不在提交副本的锁内。钩子运行期间其他程序可能又做了暂存。
+                guard try GitWriteCheck.Stamp(original.path) == originalStamp, try await head() == commit else {
+                    return GitCommitResult(commit: commit, indexIsStale: true)
+                }
                 try await write(["reset", "-q"], paths: Array(paths))
                 return GitCommitResult(commit: commit, indexIsStale: false)
             } catch {
@@ -209,12 +227,20 @@ public extension GitRepository {
             }
             if remote != "." { try await write(["fetch", "-q", "--", remote]) }
             let latest = try await snapshot()
+            if let check = writeCheck {
+                guard latest.branch == branch, latest.head == check.snapshot.head, latest.operation == nil,
+                      latest.currentRef?.upstream == check.snapshot.currentRef?.upstream,
+                      try await destinationConfiguration() == check.configuration,
+                      try await status().changes == check.status.changes,
+                      try GitWriteCheck.stamps(self, check.status) == check.files else { throw GitWriteError.changed }
+            }
             guard latest.branch == branch, let ref = latest.currentRef, let upstream = ref.upstream, !ref.upstreamGone else {
                 throw GitWriteError.noUpstream
             }
             if ref.behind == 0 { return .upToDate }
             if ref.ahead > 0 { return .diverged(upstream: upstream, ahead: ref.ahead, behind: ref.behind) }
-            try await write(["merge", "-q", "--ff-only", upstream])
+            guard let target = latest.refs.first(where: { $0.name == upstream }) else { throw GitWriteError.noUpstream }
+            try await write(["merge", "-q", "--ff-only", target.commit])
             return .fastForwarded
         }
     }
@@ -240,13 +266,14 @@ public extension GitRepository {
             ["log", "-z", "--format=\(GitCommit.format)", "--encoding=UTF-8", "--no-show-signature", "--no-patch", "--max-count=20"] + range,
             in: worktree, access: .read)
         return GitPushPlan(branch: branch, remote: target, remoteBranch: destination, createsRemoteBranch: existing == nil,
-                           setsUpstream: merge == nil, count: count, commits: GitCommit.parse(commits.fields), tip: ref.commit)
+                           setsUpstream: merge == nil, count: count, commits: GitCommit.parse(commits.fields), tip: ref.commit,
+                           remoteTip: existing?.commit, configuration: try await destinationConfiguration())
     }
 
     /// 只推送核对过的提交，从不强制。
     func push(_ plan: GitPushPlan) async throws {
         try await exclusively {
-            guard try await snapshot().refs.first(where: { $0.name == "refs/heads/\(plan.branch)" })?.commit == plan.tip else { throw GitWriteError.changed }
+            guard try await pushPlan() == plan else { throw GitWriteError.changed }
             try await write(["push", "-q"] + (plan.setsUpstream ? ["-u"] : [])
                 + ["--", plan.remote, "refs/heads/\(plan.branch):refs/heads/\(plan.remoteBranch)"])
         }

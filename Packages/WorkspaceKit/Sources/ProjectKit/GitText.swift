@@ -21,6 +21,21 @@ enum GitText {
         return snapshot.head.map { "游离 \($0.prefix(8))" } ?? "尚无提交"
     }
 
+    @MainActor static func syncStatus(_ session: ProjectSession) -> String {
+        let read = session.refsReadAt.map { "本地读取 " + time($0) } ?? "尚未读取引用"
+        guard let ref = session.snapshot.currentRef, let upstream = ref.upstream else { return "\(read) · 远程状态未知" }
+        guard !ref.upstreamGone else { return "\(read) · 找不到上游，请获取后核对" }
+        let counts = "领先 \(ref.ahead) · 落后 \(ref.behind)"
+        if upstream.hasPrefix("refs/heads/") { return "\(counts) · 本地上游\n\(read)" }
+        let latest = session.fetchedAt.map { "上次获取 " + time($0) } ?? "远程实时状态未知"
+        return "\(counts)（本地记录）\n\(read) · \(latest)"
+    }
+
+    static func upstreamName(_ name: String) -> String {
+        for prefix in ["refs/remotes/", "refs/heads/"] where name.hasPrefix(prefix) { return String(name.dropFirst(prefix.count)) }
+        return name
+    }
+
     static func describe(_ error: any Error) -> ProjectNotice {
         switch error {
         case is CancellationError: return ProjectNotice(.attention, "已取消，当前显示的是仓库实际状态")
@@ -35,11 +50,11 @@ enum GitText {
             case .authentication: "远程仓库拒绝了登录。请先在终端完成一次登录或检查 SSH 密钥"
             case .hostKey: "无法确认远程主机身份。请先在终端连接一次并核对指纹"
             case .network: "无法连接远程仓库，请检查网络"
-            case .rejected: "远程有本地没有的提交，或拒绝了此次推送。请先拉取"
+            case .rejected: "远程拒绝推送。请检查接收规则或获取最新引用后核对分叉"
             case .wouldOverwrite: "未提交的改动会被覆盖，操作没有执行。请先提交这些文件"
             case .dirty: "有尚未提交的改动，操作没有执行。请先提交"
             case .unmerged: "还有未解决的冲突"
-            case .other: "Git \(failure.command) 失败"
+            case .other: "Git \(failure.command) 失败，请核对下方原因和仓库状态后重试"
             }
             return ProjectNotice(.problem, title, details: failure.details.isEmpty ? nil : failure.details)
         default: return ProjectNotice(.problem, "操作失败，请重试", details: error.localizedDescription)
@@ -49,7 +64,8 @@ enum GitText {
     private static func describe(_ error: GitWriteError) -> String {
         switch error {
         case .changed: "仓库内容已变化，操作没有执行。请重新核对"
-        case .nothingSelected: "没有选中要提交的内容"
+        case .nothingSelected: "所选版本没有可提交的差异，请重新勾选"
+        case .ambiguousSelection: "所选内容相互抵消或路径有重叠，请分别暂存后重新核对"
         case let .partialSelection(paths): "\(paths[0]) 已有部分暂存内容，需要一起提交"
         case .operationInProgress: "请先完成或中止当前的合并或变基"
         case .invalidBranchName: "分支名称无效。不能包含空格、~、^、: 或连续的点，也不能以 - 开头"
@@ -122,7 +138,9 @@ enum GitText {
         let target = snapshot.operation?.target.map { label($0, in: snapshot) }
         switch snapshot.operation?.kind {
         case .rebase, .applyPatches:
-            return ("目标 \(target ?? "分支")", "正在重放的提交" + (snapshot.operation?.branch.map { "（\($0)）" } ?? ""))
+            let actual = snapshot.head.map { String($0.prefix(8)) } ?? "当前结果"
+            let replay = snapshot.replaying.map { " " + String($0.prefix(8)) } ?? ""
+            return ("目标 \(target ?? "分支") 上的 \(actual)", "重放 \(snapshot.operation?.branch ?? "提交")\(replay)")
         case .cherryPick, .revert:
             return ("当前分支", "提交 \(target ?? "")")
         default:
@@ -131,7 +149,8 @@ enum GitText {
     }
 
     static func label(_ commit: String, in snapshot: GitSnapshot) -> String {
-        snapshot.refs.filter { $0.commit == commit && $0.kind != .tag }.first?.shortName ?? String(commit.prefix(8))
+        let refs = snapshot.refs.filter { $0.commit == commit && $0.kind != .tag }
+        return refs.count == 1 ? refs[0].shortName : String(commit.prefix(8))
     }
 
     static func operation(_ snapshot: GitSnapshot) -> String? {

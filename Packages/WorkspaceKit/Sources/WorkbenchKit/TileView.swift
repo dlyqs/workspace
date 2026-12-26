@@ -12,6 +12,7 @@ final class TileView: NSView {
     /// 空标签页中显示的内容。
     let empty: NSView?
     private var drop: DropTarget?
+    var previewFrame: CGRect? { preview.isHidden ? nil : preview.frame }
     var onPlacementChange: ((String) -> Void)?
 
     init(workbench: WorkbenchController, empty: NSView?) {
@@ -105,27 +106,35 @@ final class TileView: NSView {
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         defer { clearDrop() }
-        guard let panel = sender.workspacePanel, let drop else { return false }
+        guard let panel = sender.workspacePanel, let drop,
+              showDrop(of: panel, at: convert(sender.draggingLocation, from: nil)), self.drop == drop else { return false }
         return workbench.move(panel, to: drop)
     }
 
     private func updateDrop(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard let panel = sender.workspacePanel else { return [] }
+        guard let panel = sender.workspacePanel else { clearDrop(); return [] }
         return showDrop(of: panel, at: convert(sender.draggingLocation, from: nil)) ? .move : []
     }
 
     /// 计算落点并显示预览。没有有效落点时返回 false。
     func showDrop(of panel: UUID, at point: CGPoint) -> Bool {
         let area = area
-        guard let found = tab?.drop(panel, at: CGPoint(x: point.x - area.minX, y: point.y - area.minY), in: area.size) else { clearDrop(); return false }
+        let local = CGPoint(x: point.x - area.minX, y: point.y - area.minY)
+        guard let tab, let found = tab.drop(panel, at: local, in: area.size) else { clearDrop(); return false }
+        // 移走源面板后相邻分屏会重新分配空间，放大也会解除。用布局副本算出最终矩形。
+        var candidate = workbench.layout
+        guard candidate.move(panel, to: found.target),
+              let tree = candidate.tab(tab.id)?.visible,
+              let frame = tree.measure(in: area, gap: TileMetrics.gap).panels.first(where: { $0.id == panel })?.frame
+        else { clearDrop(); return false }
         drop = found.target
         preview.show(found.target)
-        preview.frame = found.frame.offsetBy(dx: area.minX, dy: area.minY)
+        preview.frame = backingAlignedRect(frame, options: .alignAllEdgesNearest)
         preview.isHidden = false
         return true
     }
 
-    private func clearDrop() {
+    func clearDrop() {
         drop = nil
         preview.isHidden = true
     }

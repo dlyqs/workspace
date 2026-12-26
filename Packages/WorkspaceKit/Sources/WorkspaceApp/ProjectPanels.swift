@@ -16,6 +16,7 @@ final class ProjectPanel: PanelContent {
     private let savedDirectory: String?
     private var popover: NSPopover?
     private(set) var updates = 0
+    private var closed = false
 
     /// `terminal` 为已有的终端，用于把普通终端就地变为项目窗口。
     init(session: ProjectSession, pane: ProjectPane, library: ProjectLibrary, terminal: TerminalPanel? = nil,
@@ -81,9 +82,12 @@ final class ProjectPanel: PanelContent {
     }
 
     func activate() { update() }
+    func canNavigateReading(forward: Bool) -> Bool { forward ? model.canGoForward : model.canGoBack }
+    func navigateReading(forward: Bool) { if forward { model.goForward() } else { model.goBack() } }
 
     /// 使显示内容与模型一致，并继续关注其变化。
     func update() {
+        guard !closed else { return }
         model.reconcileRepository()
         updates += 1
         let current = updates
@@ -122,6 +126,11 @@ final class ProjectPanel: PanelContent {
     private func observeHeader() {
         _ = views
         _ = model.session.isLoaded
+        _ = model.session.refreshingStatus
+        _ = model.session.status
+        _ = model.session.isTrusted
+        _ = model.canGoBack
+        _ = model.canGoForward
         _ = model.content
         _ = model.terminalCollapsed
         _ = model.section
@@ -146,11 +155,15 @@ final class ProjectPanel: PanelContent {
             model.loadSavedFile()
             return ProjectRegionRoot(NSHostingView(rootView: ProjectFilesView(model: model)))
         case .git:
-            return ProjectRegionRoot(NSHostingView(rootView: ProjectGitView(model: model)))
+            let region = ProjectRegionRoot(NSHostingView(rootView: ProjectGitView(model: model)))
+            region.moveInReview = { [weak model] in model?.moveInReview($0) == true }
+            return region
         }
     }
 
     func close() async {
+        closed = true
+        container.onSizeClassChanged = nil
         popover?.close()
         model.close()
         await terminal?.close()
@@ -268,7 +281,7 @@ final class ProjectCoordinator {
         if reuses, let existing {
             workbench().reveal(existing.id)
         } else {
-            let view = library.records.first { $0.path == session.path }?.view ?? .terminal
+            let view = library.preferredView(for: session.path)
             workbench().open(.project(ProjectPane(path: session.path, view: view)), inNewTab: inNewTab)
         }
         return true
@@ -332,7 +345,8 @@ final class ProjectCoordinator {
     }
 
     private func present(_ prompt: OperationPrompt, in window: NSWindow) {
-        presentSheet(in: window) { OperationPromptView(prompt: prompt, dismiss: $0) }
+        let available = CGSize(width: window.contentLayoutRect.width - 32, height: window.contentLayoutRect.height - 40)
+        presentSheet(in: window) { OperationPromptView(prompt: prompt, available: available, dismiss: $0) }
     }
 }
 

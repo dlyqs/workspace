@@ -114,7 +114,8 @@ struct ChangeLetter: View {
 
     var body: some View {
         Text(GitText.letter(change))
-            .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(color)
+            .font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(.primary)
+            .frame(width: 16, height: 17).background(color.opacity(0.15), in: .rect(cornerRadius: 4))
             .help(change.area == .untracked ? "未跟踪" : GitText.name(change.kind))
             .accessibilityLabel(change.area == .untracked ? "未跟踪" : GitText.name(change.kind))
     }
@@ -137,27 +138,59 @@ struct CommitPane: View {
     var body: some View {
         let session = model.session, actions = model.actions
         VStack(spacing: 0) {
-            OperationBanner(session: session, actions: actions)
-            ChangeList(model: model, session: session, actions: actions)
+            OperationBanner(model: model, session: session, actions: actions)
+            VStack(spacing: 0) {
+                ChangeList(model: model, session: session, actions: actions)
+            }.frame(maxHeight: .infinity).background(Color(nsColor: .windowBackgroundColor))
             Divider()
             if let notice = session.notice { NoticeView(notice: notice) { session.notice = nil }.padding(10) }
-            if session.snapshot.operation == nil { CommitForm(session: session, commit: session.commit, actions: actions) }
+            if session.snapshot.operation == nil {
+                let count = Set(session.commit.selection.map(\.path)).count
+                if model.showsCommitForm {
+                    Button("收起提交表单", systemImage: "chevron.down") { model.showsCommitForm = false }
+                        .buttonStyle(.borderless).padding(.top, 8)
+                    ScrollView { CommitForm(session: session, commit: session.commit, actions: actions) }
+                        .frame(maxHeight: 218)
+                } else {
+                    if !session.commit.combinedPaths.isEmpty {
+                        Label("工作区版本包含已暂存的改动", systemImage: "info.circle")
+                            .font(.callout).foregroundStyle(Color.primary.opacity(0.82)).padding(.horizontal, 10).padding(.top, 8)
+                    }
+                    Button { model.showsCommitForm = true } label: {
+                        Text("准备提交（\(count) 个文件）…").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large).padding(12)
+                    .help("展开提交消息和操作，勾选的文件计入本次提交")
+                }
+            }
         }
     }
 }
 
 struct OperationBanner: View {
+    let model: ProjectWindowModel
     let session: ProjectSession
     let actions: GitActions
 
     var body: some View {
         if let operation = session.snapshot.operation, let title = GitText.operation(session.snapshot) {
-            let conflicts = session.status?.changes(in: .conflicted).count ?? 0
+            let remaining = session.status?.changes(in: .conflicted) ?? []
+            let known = session.status?.isTruncated == false && session.problem == nil
             VStack(alignment: .leading, spacing: 8) {
                 Label(title, systemImage: "arrow.triangle.merge").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                Text(conflicts > 0 ? "还有 \(conflicts) 个文件需要解决冲突" : "冲突已全部解决，可以继续").font(.caption).foregroundStyle(.secondary)
+                if !known {
+                    Button("刷新仓库后核对冲突") { session.refresh() }
+                } else if let first = remaining.first {
+                    Button("查看剩余 \(remaining.count) 个冲突", systemImage: "list.bullet") {
+                        model.changeFilter = ""
+                        model.show(first)
+                    }.buttonStyle(.borderless)
+                    Text("逐个采用一方，或编辑并保存结果后标记已解决。").font(.callout).foregroundStyle(Color.primary.opacity(0.82))
+                } else {
+                    Text("没有未解决的冲突，核对暂存结果后继续。").font(.callout).foregroundStyle(Color.primary.opacity(0.82))
+                }
                 HStack {
-                    Button("继续") { actions.continueOperation() }.buttonStyle(.borderedProminent).disabled(conflicts > 0)
+                    Button("继续…") { actions.continueOperation() }.buttonStyle(.borderedProminent).disabled(!known || !remaining.isEmpty)
                     if operation.kind != .merge { Button("跳过") { actions.skipCommit() } }
                     Button("中止") { actions.abortOperation() }
                 }
@@ -180,25 +213,47 @@ private struct ChangeList: View {
             if status.changes.isEmpty {
                 ContentUnavailableView("没有变更", systemImage: "checkmark.circle").frame(maxHeight: .infinity)
             } else {
-                List(selection: Binding(get: { model.selectedChange }, set: { id in
-                    if let change = status.changes.first(where: { $0.id == id }) { model.show(change) }
-                })) {
-                    ForEach(GitFileChange.Area.allCases, id: \.self) { area in
-                        let changes = status.changes(in: area)
-                        if !changes.isEmpty {
-                            Section {
-                                ForEach(changes) { row($0).tag($0.id).listRowSeparator(.hidden) }
-                            } header: {
-                                header(area, changes)
+                HStack(spacing: 5) {
+                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
+                    TextField("筛选变更路径", text: $model.changeFilter)
+                        .textFieldStyle(.plain)
+                        .onSubmit { if let first = model.adjacentChange(1) { model.show(first) } }
+                    if !model.changeFilter.isEmpty {
+                        Button("清除筛选", systemImage: "xmark.circle.fill") { model.changeFilter = "" }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    }
+                }
+                .padding(.horizontal, 12).frame(height: 34)
+                Divider()
+                let groups = ProjectWindowModel.reviewOrder.map { model.visibleChanges(in: $0, status: status) }
+                ScrollViewReader { proxy in
+                    List(selection: Binding(get: { model.selectedChange }, set: { id in
+                        if let change = status.changes.first(where: { $0.id == id }) { model.show(change) }
+                    })) {
+                        if groups.allSatisfy(\.isEmpty) {
+                            Text("没有匹配的路径，请修改筛选").foregroundStyle(.secondary)
+                        }
+                        ForEach(groups.indices, id: \.self) { index in
+                            let area = ProjectWindowModel.reviewOrder[index]
+                            let changes = groups[index]
+                            if !changes.isEmpty {
+                                Section {
+                                    ForEach(changes) { row($0).tag($0.id).listRowSeparator(.hidden) }
+                                } header: {
+                                    header(area, changes)
+                                }
                             }
                         }
+                        if status.isTruncated { Text("变更过多，只显示一部分").foregroundStyle(.primary) }
                     }
-                    if status.isTruncated { Text("变更过多，只显示一部分").foregroundStyle(.secondary) }
-                }
-                .listStyle(.inset).scrollContentBackground(.hidden)
-                .environment(\.defaultMinListRowHeight, 22)
-                .contextMenu(forSelectionType: GitFileChange.ID.self) { ids in
-                    menu(status.changes.filter { ids.contains($0.id) })
+                    .listStyle(.inset).scrollContentBackground(.hidden)
+                    .environment(\.defaultMinListRowHeight, 22)
+                    .contextMenu(forSelectionType: GitFileChange.ID.self) { ids in
+                        menu(status.changes.filter { ids.contains($0.id) })
+                    }
+                    .onChange(of: model.selectedChange, initial: true) { _, id in
+                        if let id { proxy.scrollTo(id) }
+                    }
                 }
             }
         } else {
@@ -217,7 +272,7 @@ private struct ChangeList: View {
                     let value = selected < changes.count
                     changes.forEach { session.commit.set($0, selected: value) }
                 }
-                .labelStyle(.iconOnly).buttonStyle(.plain)
+                .labelStyle(.iconOnly).buttonStyle(.plain).disabled(!session.isReady).help("只更改本组当前显示的提交勾选")
             }
             Text("\(GitText.name(area)) \(changes.count)")
         }
@@ -228,12 +283,23 @@ private struct ChangeList: View {
             if change.area != .conflicted, !isLocked {
                 Toggle("提交 \(change.path)", isOn: Binding(
                     get: { session.commit.selection.contains(change.id) }, set: { session.commit.set(change, selected: $0) }))
-                    .toggleStyle(.checkbox).labelsHidden()
+                    .toggleStyle(.checkbox).labelsHidden().disabled(!session.isReady)
+                    .help("加入或移出本次提交，不修改暂存区")
             }
-            Text((change.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).layoutPriority(1)
-            Text((change.path as NSString).deletingLastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+            VStack(alignment: .leading, spacing: 2) {
+                Text((change.path as NSString).lastPathComponent).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                let directory = (change.path as NSString).deletingLastPathComponent
+                if session.commit.partiallyStaged.contains(change.path), change.area == .unstaged {
+                    Text(session.commit.selection.contains(change.id) ? "含已暂存部分" : "勾选会包含已暂存部分")
+                        .font(.callout).foregroundStyle(Color.primary.opacity(0.82))
+                }
+                if !directory.isEmpty { Text(directory).font(.callout).foregroundStyle(Color.primary.opacity(0.82)).lineLimit(1).truncationMode(.head) }
+            }.padding(.vertical, 4).layoutPriority(1)
             Spacer(minLength: 0)
             ChangeLetter(change: change)
+        }
+        .overlay(alignment: .leading) {
+            if model.selectedChange == change.id { Capsule().fill(.tint).frame(width: 3).offset(x: -7) }
         }
         .help(change.originalPath.map { "\($0) → \(change.path)" } ?? change.path)
     }
@@ -278,21 +344,27 @@ private struct CommitForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("提交消息", text: $commit.message, prompt: Text("提交消息"), axis: .vertical)
-                .lineLimit(3...8).textFieldStyle(.roundedBorder).labelsHidden()
-            Text(summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("提交") { actions.commit() }.buttonStyle(.borderedProminent)
-                Button("提交并推送") { actions.commitAndPush() }.disabled(session.snapshot.remotes.isEmpty || session.snapshot.branch == nil)
+                .lineLimit(2...6).textFieldStyle(.roundedBorder).labelsHidden().disabled(!session.isReady)
+            Text(summary).font(.callout).foregroundStyle(Color.primary.opacity(0.82)).fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack { buttons }.fixedSize()
+                VStack(alignment: .leading) { buttons }
             }
             .disabled(!actions.canCommit)
         }
         .padding(10)
     }
 
+    @ViewBuilder private var buttons: some View {
+        Button("本地提交…") { actions.commit() }.buttonStyle(.borderedProminent)
+        Button("提交并推送…") { actions.commitAndPush() }.disabled(session.snapshot.remotes.isEmpty || session.snapshot.branch == nil)
+    }
+
     private var summary: String {
         let count = Set(commit.selection.map(\.path)).count
         guard count > 0 else { return "勾选要提交的文件" }
         var text = "将提交 \(count) 个文件到 \(session.snapshot.branch ?? "当前提交（不在分支上）")"
+        if !commit.combinedPaths.isEmpty { text += "。\(commit.combinedPaths.count) 个工作区版本包含已暂存部分" }
         if let first = commit.partialPaths.first {
             let others = commit.partialPaths.count - 1
             text += "。\((first as NSString).lastPathComponent)\(others > 0 ? " 等 \(others + 1) 个文件" : "")只提交已暂存的部分"
@@ -313,13 +385,13 @@ public struct NoticeView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Label(notice.title, systemImage: symbol).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+                Label(notice.title, systemImage: symbol).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button("关闭提示", systemImage: "xmark", action: dismiss).labelStyle(.iconOnly).buttonStyle(.borderless)
             }
             if let details = notice.details {
                 ScrollView {
-                    Text(details).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(details).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 90)
             }
@@ -335,14 +407,6 @@ public struct NoticeView: View {
         case .success: "checkmark.circle"
         case .attention: "exclamationmark.circle.fill"
         case .problem: "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var color: Color {
-        switch notice.level {
-        case .success: .secondary
-        case .attention: .orange
-        case .problem: .red
         }
     }
 }

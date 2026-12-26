@@ -20,15 +20,23 @@ struct OpenItem: Identifiable, Equatable {
     }
 
     var section: Section
+    var windowLabel: String?
+    var heading: String { windowLabel ?? section.rawValue }
     var symbol: String
     var title: String
     var note = ""
     var subtitle = ""
     /// 不直接显示、但可用于筛选和提示的内容。
     var detail = ""
+    /// 连接前复核列表中的配置，避免旧条目连接到编辑后的目标。
+    var server: SSHProfile?
     var action: Action
 
     var id: Action { action }
+    var help: String {
+        if case .server = action { return "连接服务器。可在更多操作中编辑并查看主机和用户" }
+        return detail
+    }
     var spokenLabel: String { [title, note, subtitle].filter { !$0.isEmpty }.joined(separator: "，") }
 }
 
@@ -76,7 +84,7 @@ final class Launcher {
     func filter(_ items: [OpenItem], matching query: String) -> [OpenItem] {
         let words = query.split(whereSeparator: \.isWhitespace)
         return items.filter { item in
-            words.allSatisfy { word in [item.title, item.note, item.subtitle, item.detail, item.section.rawValue].contains { $0.localizedStandardContains(word) } }
+            words.allSatisfy { word in [item.title, item.note, item.subtitle, item.detail, item.section.rawValue, item.heading].contains { $0.localizedStandardContains(word) } }
         }
     }
 
@@ -96,8 +104,16 @@ final class Launcher {
             result.append(OpenItem(section: .projects, symbol: "folder", title: name, note: opened == nil ? place : "另开新面板", detail: place,
                                    action: .project(path: path, again: opened != nil)))
         }
-        for server in servers.profiles {
-            result.append(OpenItem(section: .servers, symbol: "server.rack", title: server.name, note: server.host, detail: server.user ?? "", action: .server(server.id)))
+        if !servers.profiles.isEmpty {
+            let desk = workbench()
+            let sessions = desk.layout.panels.compactMap { (desk.content($0.id) as? SSHPanel)?.session }
+            for server in servers.profiles {
+                let matches = sessions.filter { $0.profile == server }
+                let status = matches.first(where: { $0.isActive })?.summary ?? matches.first?.summary ?? "未连接"
+                let keywords = [server.host, server.user].compactMap { $0 }.joined(separator: " ")
+                result.append(OpenItem(section: .servers, symbol: "server.rack", title: server.displayName,
+                                       note: status, detail: keywords, server: server, action: .server(server.id)))
+            }
         }
         result.append(OpenItem(section: .servers, symbol: "plus", title: "添加服务器", action: .addServer))
         result.append(OpenItem(section: .accounts, symbol: "person.crop.circle", title: "账号总览", action: .accounts))
@@ -109,8 +125,11 @@ final class Launcher {
         case let .project(path, again: false):
             return [OpenCommand(title: "从列表移除", isDestructive: true) { [weak self] in self?.confirmForget(path) }]
         case let .server(id):
-            guard let profile = servers.profile(id) else { return [] }
-            return [OpenCommand(title: "连接") { [weak self] in self?.connect(profile) },
+            guard let profile = servers.profile(id), profile == item.server else { return [] }
+            return [OpenCommand(title: "连接") { [weak self] in
+                        guard self?.servers.profile(id) == profile else { return }
+                        self?.connect(profile)
+                    },
                     OpenCommand(title: "编辑") { [weak self] in self?.edit(profile) },
                     OpenCommand(title: "删除", isDestructive: true) { [weak self] in self?.confirmDelete(profile) }]
         case .accounts: return [OpenCommand(title: "在新 macOS 窗口打开") { [weak self] in self?.detachAccounts() }]
@@ -187,7 +206,7 @@ final class Launcher {
 
     private func confirmDelete(_ profile: SSHProfile) {
         guard let window = hostWindow else { return }
-        let alert = NSAlert.confirming("删除服务器“\(profile.name)”？",
+        let alert = NSAlert.confirming("删除服务器“\(profile.displayName)”？",
                                        detail: "将删除此配置和钥匙串中的密码。已打开的连接不受影响。", action: "删除")
         presentConfirmation(alert, window) { [weak self] in
             guard let self, servers.profile(profile.id) == profile else { return }
@@ -221,12 +240,21 @@ final class Launcher {
 @MainActor @Observable
 final class OpenListModel {
     let launcher: Launcher
-    /// 搜索时首项默认选中，回车即可打开。
+    /// 空查询优先选上一个面板，输入关键词后选首个匹配项。
     @ObservationIgnored let isSearch: Bool
     let tabsOnly: Bool
     // 浮层打开时固定候选身份，不能因后台标题变化把回车投到另一行。
     private let snapshot: [OpenItem]?
-    var query = "" { didSet { if query != oldValue { selection = isSearch ? 0 : nil } } }
+    private let initialSelection: Int?
+    private(set) var problem: String?
+    @ObservationIgnored var onProblem: ((String) -> Void)?
+    var query = "" {
+        didSet {
+            guard query != oldValue else { return }
+            problem = nil
+            selection = query.isEmpty ? initialSelection : (isSearch ? 0 : nil)
+        }
+    }
     private(set) var selection: Int?
     var hovered: OpenItem.Action?
     /// 打开前调用，用于关闭浮层。
@@ -240,7 +268,12 @@ final class OpenListModel {
         snapshot = tabsOnly ? launcher.tabItems() : (isSearch ? launcher.searchItems() : nil)
         self.launcher = launcher
         self.isSearch = isSearch
-        selection = isSearch ? 0 : nil
+        if isSearch, !tabsOnly, let previous = launcher.workbench().previousPanelID {
+            initialSelection = snapshot?.firstIndex { $0.action == .reveal(previous) } ?? 0
+        } else {
+            initialSelection = isSearch ? 0 : nil
+        }
+        selection = initialSelection
     }
 
     var items: [OpenItem] {
@@ -257,6 +290,7 @@ final class OpenListModel {
     }
 
     var hint: String {
+        if let problem { return problem }
         guard let selected else { return "Esc 取消" }
         return launcher.hint(for: selected)
     }
@@ -268,15 +302,34 @@ final class OpenListModel {
     func move(_ step: Int) {
         let items = items
         guard !items.isEmpty else { return }
+        problem = nil
         let next = selection.map { min($0, items.count - 1) + step } ?? (step > 0 ? 0 : -1)
         selection = (next + items.count) % items.count
         onMove?(items[selection!])
     }
 
     func open(_ item: OpenItem, inNewTab: Bool = false) {
+        // 检查旧快照中的身份，关闭浮层后才允许改变焦点。
+        let desk = launcher.workbench()
+        switch item.action {
+        case let .server(id) where item.server == nil || item.server != launcher.servers.profile(id):
+            return unavailable("连接配置已变更，请重新打开列表并核对服务器")
+        case let .reveal(id) where desk.layout.panel(id) == nil:
+            return unavailable("面板已关闭，请选择其他面板或按 Esc 返回")
+        case let .tab(id):
+            guard let window = desk.layout.window(ofTab: id), window.id == desk.focusedWindow else {
+                return unavailable("标签页已关闭，请重新选择或按 Esc 返回")
+            }
+        default: break
+        }
         willOpen()
         reset()
         launcher.perform(item.action, inNewTab: inNewTab)
+    }
+
+    func unavailable(_ message: String) {
+        problem = message
+        onProblem?(message)
     }
 
     func run(_ command: OpenCommand) {
@@ -308,6 +361,7 @@ final class OpenListModel {
     private func reset() {
         hovered = nil
         query = ""
-        selection = isSearch ? 0 : nil
+        problem = nil
+        selection = initialSelection
     }
 }

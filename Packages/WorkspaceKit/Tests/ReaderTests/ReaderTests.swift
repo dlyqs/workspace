@@ -119,6 +119,43 @@ private func hostileSamples() -> [String] {
         #expect(render(text).text.length > 0)
     }
 
+    @Test func largeTablesBatchCompleteBlocks() throws {
+        let rows = (1...449).map { "| \($0) | 二 |\n" }.joined()
+        let source = MarkdownSource("| 甲 | 乙 |\n|---|---|\n" + rows)
+        let resources = MarkdownResources(directory: "/", root: "/")
+        var parts: [MarkdownSegment] = []
+        MarkdownRenderer.render(source, resources: resources, size: 256) {
+            if $0.text.length > 0 { parts.append($0) }
+            return true
+        }
+        try #require(parts.count == 3)
+        #expect(parts.map(\.isLast) == [false, false, true])
+        var whole: [MarkdownSegment] = []
+        MarkdownRenderer.render(source, resources: resources) { whole.append($0); return true }
+        #expect(whole.count == 1 && whole[0].isLast)
+        #expect(parts.map(\.text.string).joined() == render(source.text).text.string)
+        #expect(parts[0].anchors.last?.endLine == 201)
+        #expect(parts[1].anchors.first?.line == 202)
+        #expect(parts[1].anchors.last?.endLine == 401)
+        #expect(parts[2].anchors.first?.line == 402)
+        var delivered = 0
+        MarkdownRenderer.render(source, resources: resources, size: 256) { _ in
+            delivered += 1
+            return false
+        }
+        #expect(delivered == 1)
+    }
+
+    @Test func longProseDeliversTheFirstScreenEarly() throws {
+        let source = MarkdownSource(String(repeating: "开头 **正文** 结尾\n\n", count: 10_000))
+        var pieces: [MarkdownSegment] = []
+        MarkdownRenderer.render(source, resources: .init(directory: "/", root: "/")) { pieces.append($0); return true }
+        try #require(pieces.count >= 3)
+        #expect((8192..<8208).contains(pieces[0].text.length))
+        #expect(pieces[1].text.length >= 40_000)
+        #expect(pieces.map(\.text.string).joined() == String(repeating: "开头 正文 结尾\n", count: 10_000))
+    }
+
     @Test func segmentsJoinIntoTheSameText() {
         let text = String(repeating: sample.components(separatedBy: "---\n").dropFirst(2).joined(separator: "---\n") + "\n\n", count: 40)
         var pieces: [MarkdownSegment] = []
@@ -180,6 +217,34 @@ private func hostileSamples() -> [String] {
 }
 
 @Suite struct Positions {
+    @Test @MainActor func destructionDisconnectsOwnedTextSystem() throws {
+        let layout = try autoreleasepool {
+            let view = ReaderView()
+            let layout = try #require(view.textView.layoutManager)
+            #expect(layout.textContainers.count == 1 && layout.textStorage != nil)
+            return layout
+        }
+        #expect(layout.textContainers.isEmpty && layout.textStorage == nil)
+    }
+
+    @Test @MainActor func closeReleasesTextOnlyWhenDismantled() async throws {
+        let view = ReaderView()
+        view.frame = NSRect(x: 0, y: 0, width: 600, height: 500)
+        view.layoutSubtreeIfNeeded()
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |\n"
+        for text in [table, String(repeating: "## 标题\n\n正文\n\n", count: 8000), table] {
+            view.load(MarkdownSource(text), resources: .init(directory: "/", root: "/"), at: 1)
+            await view.finishLoading()
+            let storage = try #require(view.textView.textStorage)
+            #expect((storage is ReaderStorage) == (text.utf8.count > ReaderView.exactLength))
+            view.cancel()
+            #expect(storage.length > 0 && view.isReady)
+            view.close()
+            #expect(storage.length == 0 && view.topLine == nil)
+            #expect(!view.isReady && !view.isComplete)
+        }
+    }
+
     @Test func editsKeepTheNearestHeading() {
         let old = MarkdownSource("# 甲\n\n正文\n\n# 乙\n\n一\n\n二\n\n# 丙\n").headings
         let inserted = MarkdownSource("# 甲\n\n正文\n\n新增\n\n新增\n\n# 乙\n\n一\n\n二\n\n# 丙\n").headings
@@ -235,5 +300,68 @@ private func hostileSamples() -> [String] {
         view.load(MarkdownSource("新增\n\n" + text), resources: .init(directory: "/", root: "/"), at: line + 2)
         await view.finishLoading()
         #expect((view.textView.string as NSString).substring(with: view.textView.selectedRange()) == "第 201 节")
+    }
+}
+
+extension Positions {
+    @Test @MainActor func largeCodeTracksDeferredJumpAndWidth() async throws {
+        let rows = (1...45_000).map { "let value = \($0) // 说明\n" }.joined()
+        let source = MarkdownSource("```swift\n" + rows + "```\n")
+        let resources = MarkdownResources(directory: "/", root: "/")
+        var chunks: [MarkdownSegment] = []
+        MarkdownRenderer.render(source, resources: resources) { chunks.append($0); return true }
+        #expect(chunks.count > 50 && chunks.allSatisfy { $0.text.length < 16_384 })
+        #expect(chunks.map(\.text.string).joined().hasPrefix(rows))
+        var delivered = 0
+        MarkdownRenderer.render(source, resources: resources) { _ in delivered += 1; return delivered < 2 }
+        #expect(delivered == 2)
+        let view = ReaderView()
+        view.frame = NSRect(x: 0, y: 0, width: 620, height: 460)
+        view.layoutSubtreeIfNeeded()
+        view.load(source, resources: resources, at: 1)
+        view.scroll(toLine: 18_000)
+        view.scroll(toLine: 42_000)
+        await view.finishLoading()
+        var errors = [abs(try #require(view.topLine) - 42_000)]
+        for line in [10, 11_111, 37_518, 808, 32_000] {
+            view.scroll(toLine: Double(line))
+            errors.append(abs(try #require(view.topLine) - Double(line)))
+        }
+        view.frame.size.width = 340
+        view.layoutSubtreeIfNeeded()
+        await view.finishReflow()
+        errors.append(abs(try #require(view.topLine) - 32_000))
+        print("代码块定位误差（行）", errors)
+        #expect(errors.allSatisfy { $0 < 2 })
+        view.load(source, resources: resources, at: 41_000)
+        view.load(MarkdownSource("# 最后一次\n"), resources: resources, at: 1)
+        await view.finishLoading()
+        #expect(view.textView.string == "最后一次\n")
+    }
+}
+
+extension Rendering {
+    @Test func positionsMoveWithinASection() {
+        let old = MarkdownSource("# 标题\n\n开头\n\n当前段落\n\n尾段\n")
+        let revised = MarkdownSource("# 标题\n\n新增\n\n开头\n\n当前段落\n\n尾段\n")
+        #expect(revised.relocatedLine(5, from: old) == 7)
+        let ambiguous = MarkdownSource("# 标题\n\n当前段落\n\n中间\n\n当前段落")
+        #expect(ambiguous.relocatedLine(5, from: old) == 5)
+    }
+
+    @Test @MainActor func attributedRangesCrossBatchBoundaries() {
+        let storage = ReaderStorage()
+        storage.appendPart(NSAttributedString(string: "😀\n", attributes: [.link: "#起点"]))
+        storage.appendPart(NSAttributedString(string: "第二段", attributes: [.link: "#结束"]))
+        var range = NSRange()
+        #expect(storage.attribute(.link, at: 4, effectiveRange: &range) as? String == "#结束")
+        #expect(range == NSRange(location: 3, length: 3))
+        storage.setAttributes([.link: "#中间"], range: NSRange(location: 2, length: 2))
+        #expect(storage.attributedSubstring(from: NSRange(location: 2, length: 2)).string == "\n第")
+        #expect(storage.attribute(.link, at: 3, effectiveRange: nil) as? String == "#中间")
+        storage.replaceCharacters(in: NSRange(location: 2, length: 2), with: "一")
+        #expect(storage.string == "😀一二段")
+        storage.reset()
+        #expect(storage.length == 0 && storage.string.isEmpty)
     }
 }

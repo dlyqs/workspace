@@ -33,25 +33,25 @@ public struct AccountsView: View {
 
     private var content: some View {
         GeometryReader { geometry in
-            let spacing: CGFloat = 12, margin: CGFloat = 16
+            let spacing: CGFloat = 12, margin: CGFloat = geometry.size.width < 332 ? 8 : 16
             let width = geometry.size.width - margin * 2
             // 列宽不小于 320，过宽时不再拉伸，避免进度条横贯整个屏幕。
             let count = max(1, Int((width + spacing) / (320 + spacing)))
             let columns = Array(repeating: GridItem(.flexible(minimum: 0, maximum: 460), spacing: spacing, alignment: .top), count: count)
-            // 极窄面板仍可水平滚到刷新和恢复入口。
-            ScrollView(width < 300 ? [.horizontal, .vertical] : .vertical) {
+            let compact = width < 300
+            ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     ForEach(model.sections) { section in
                         VStack(alignment: .leading, spacing: 10) {
                             ServiceHeader(service: section.service)
-                            ForEach(section.notices) { ConsentCard(state: $0, model: model).frame(maxWidth: 460 * CGFloat(count) + spacing * CGFloat(count - 1)) }
+                            ForEach(section.notices) { ConsentCard(state: $0, model: model, compact: compact).frame(maxWidth: 460 * CGFloat(count) + spacing * CGFloat(count - 1)) }
                             LazyVGrid(columns: columns, alignment: .leading, spacing: spacing) {
-                                ForEach(section.rows) { AccountCard(row: $0, model: model) }
+                                ForEach(section.rows) { AccountCard(row: $0, model: model, compact: compact) }
                             }
                         }
                     }
                 }
-                .frame(width: max(300, width), alignment: .leading)
+                .frame(width: max(0, width), alignment: .leading)
                 .padding(.horizontal, margin).padding(.top, 4).padding(.bottom, 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -100,49 +100,64 @@ private struct AccountsToolbar: View {
         HStack(spacing: 4) {
             if model.isSigningIn {
                 ProgressView().controlSize(.small)
-                Text("请在浏览器中完成登录").foregroundStyle(.secondary).lineLimit(1).padding(.leading, 4)
-                Button("取消") { model.cancelLogin() }.controlSize(.small)
+                ViewThatFits(in: .horizontal) {
+                    Text("请在浏览器中完成登录")
+                    Text("登录中")
+                    EmptyView()
+                }.foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("取消") { model.cancelLogin() }.fixedSize().keyboardShortcut(.cancelAction)
             } else {
-                TimelineView(.everyMinute) { context in
-                    Text(summary(context.date)).foregroundStyle(.secondary).lineLimit(1)
+                ViewThatFits(in: .horizontal) {
+                    TimelineView(.everyMinute) { context in
+                        Text(model.isRefreshingAll ? "正在刷新全部账号" : summary(context.date))
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Color.clear.frame(width: 0, height: 0)
                 }
+                Spacer(minLength: 0)
+                controls
             }
-            Spacer(minLength: 8)
-            Menu {
-                Picker("排序", selection: Binding(get: { model.order }, set: { model.setOrder($0) })) {
-                    Text("正在使用的优先").tag(AccountOrder.added)
-                    Section("剩余最多") {
-                        Text("5 小时额度").tag(AccountOrder.remainingFiveHours)
-                        Text("每周额度").tag(AccountOrder.remainingWeek)
-                        Text("每月额度").tag(AccountOrder.remainingMonth)
-                    }
-                    Section("最早重置") {
-                        Text("5 小时额度").tag(AccountOrder.resetFiveHours)
-                        Text("每周额度").tag(AccountOrder.resetWeek)
-                        Text("每月额度").tag(AccountOrder.resetMonth)
-                    }
-                }
-                .pickerStyle(.inline).labelsHidden()
-            } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
-                .quietIcon().help("排序").disabled(model.isEmpty)
-            Button("全部刷新", systemImage: "arrow.clockwise") { model.refreshAll() }
-                .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.primary).frame(width: 28, height: 28).help("全部刷新")
-            Menu {
-                Section("单独登录其他账号") {
-                    ForEach(model.connectedServices, id: \.self) { service in
-                        Button(service.displayName) { model.requestAdd(service) }
-                    }
-                }
-                .disabled(model.isSigningIn)
-                if model.hasIgnored {
-                    Divider()
-                    Button("恢复移除的账号") { model.restoreIgnored() }
-                }
-            } label: { Label("更多", systemImage: "ellipsis") }
-                .quietIcon().help("更多")
         }
         .font(.callout)
-        .padding(.leading, 16).padding(.trailing, 10).frame(height: 44)
+        .padding(.leading, 16).padding(.trailing, 10).frame(minHeight: 44)
+    }
+
+    @ViewBuilder private var controls: some View {
+        Menu {
+            Picker("排序", selection: Binding(get: { model.order }, set: { model.setOrder($0) })) {
+                Text("正在使用的优先").tag(AccountOrder.added)
+                Section("剩余最多") {
+                    Text("5 小时额度").tag(AccountOrder.remainingFiveHours)
+                    Text("每周额度").tag(AccountOrder.remainingWeek)
+                    Text("每月额度").tag(AccountOrder.remainingMonth)
+                }
+                Section("最早重置") {
+                    Text("5 小时额度").tag(AccountOrder.resetFiveHours)
+                    Text("每周额度").tag(AccountOrder.resetWeek)
+                    Text("每月额度").tag(AccountOrder.resetMonth)
+                }
+            }
+            .pickerStyle(.inline).labelsHidden()
+            Divider()
+            Button("按当前额度重新排序") { model.setOrder(model.order) }.disabled(model.order == .added)
+        } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+            .quietIcon().help("排序").disabled(model.isEmpty)
+        Button("全部刷新", systemImage: "arrow.clockwise") { model.refreshAll() }
+            .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.primary).frame(width: 28, height: 28).help("全部刷新并重新排序").disabled(model.isRefreshingAll)
+        Menu {
+            Section("单独登录其他账号") {
+                ForEach(model.connectedServices, id: \.self) { service in
+                    Button(service.displayName) { model.requestAdd(service) }
+                }
+            }
+            .disabled(model.isSigningIn)
+            if model.hasIgnored {
+                Divider()
+                Button("恢复移除的账号") { model.restoreIgnored() }
+            }
+        } label: { Label("更多", systemImage: "ellipsis") }
+            .quietIcon().help("更多")
     }
 
     private func summary(_ now: Date) -> String {
@@ -190,22 +205,24 @@ private struct ServiceIcon: View {
 private struct ConsentCard: View {
     let state: LocalClientState
     let model: AccountsModel
+    let compact: Bool
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        layout {
             Image(systemName: needsConsent ? "lock.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(needsConsent ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange)).frame(width: 20).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(needsConsent ? AccountText.join("允许读取 \(state.client.displayName)", "的额度") : AccountText.join(state.client.displayName, "已登录，但读不到额度")).fontWeight(.medium)
                 Text(needsConsent ? "在系统提示中输入 Mac 登录密码并点“允许”。只需一次，以后自动更新。" : AccountText.failure(state.failure ?? .unreadable, service: state.client.service))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 8)
+            if !compact { Spacer(minLength: 8) }
             if state.isReading { ProgressView().controlSize(.small) } else {
-                Button(needsConsent ? "允许" : "重试") { model.allow(state.client) }
+                Button(needsConsent ? "允许" : "重试") { model.allow(state.client) }.fixedSize()
             }
         }
-        .padding(14).card()
+        .padding(compact ? 8 : 14).card()
     }
 
     private var needsConsent: Bool { state.failure == .consentRequired }

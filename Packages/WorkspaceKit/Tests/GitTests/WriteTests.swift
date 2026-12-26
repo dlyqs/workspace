@@ -214,7 +214,15 @@ import Testing
             try await repo.commitAll("init")
             await #expect(throws: GitWriteError.noRemote) { try await repo.fetch() }
             await #expect(throws: GitWriteError.noUpstream) { try await repo.pull() }
-            try await repo.git("remote", "add", "origin", "ssh://nobody@127.0.0.1:1/x")
+            if ProcessInfo.processInfo.environment["GIT_ALLOW_PROTOCOL"] == "file" {
+                // 隔离验证不连接 SSH，由本地 bare 仓库的传输程序模拟拒绝连接。
+                let bare = box.root.appendingPathComponent("remote.git")
+                try await repo.git("init", "-q", "--bare", bare.path)
+                try await repo.git("remote", "add", "origin", bare.path)
+                try await repo.git("config", "remote.origin.uploadpack", "echo 'Connection refused' >&2; exit 1; #")
+            } else {
+                try await repo.git("remote", "add", "origin", "ssh://nobody@127.0.0.1:1/x")
+            }
             let failure = await #expect(throws: GitFailure.self) { try await repo.fetch() }
             #expect(failure?.reason == .network)
         }

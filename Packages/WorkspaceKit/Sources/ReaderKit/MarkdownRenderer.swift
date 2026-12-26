@@ -2,7 +2,7 @@ import AppKit
 import cmark_gfm
 import cmark_gfm_extensions
 
-/// 排版结果的一段，总在顶层内容的边界处分开。创建后不再修改，可跨线程传递。
+/// 排版结果的一段，在顶层内容、独立表格或长代码的行边界处分开。创建后不再修改，可跨线程传递。
 struct MarkdownSegment: @unchecked Sendable {
     struct Anchor: Equatable {
         /// 段内的字符位置与长度。
@@ -15,6 +15,7 @@ struct MarkdownSegment: @unchecked Sendable {
 
     var text: NSAttributedString
     var anchors: [Anchor]
+    var isLast = false
 }
 
 /// 把 Markdown 排成原生富文本。在后台执行。
@@ -60,20 +61,45 @@ struct MarkdownRenderer {
     private var isLargeTable = false
     private var alignments: [NSTextAlignment] = []
 
-    /// 每满 `size` 个字符交出一段。`emit` 返回 false 时停止。
+    /// 正文首段只等几屏文字。此后每满 `size` 个字符交出一段，`emit` 返回 false 时停止。
     static func render(_ source: MarkdownSource, resources: MarkdownResources, size: Int = 40_000, emit: (MarkdownSegment) -> Bool) {
         var renderer = MarkdownRenderer(resources: resources)
+        var target = source.text.utf8.count > ReaderView.exactLength ? min(size, 8192) : size
         if let front = source.frontMatter { renderer.code(front, line: 1, endLine: source.frontMatterLines) }
         CMark.parse(source.body) { root in
             var isActive = true
             CMark.walk(root) { event, node in
-                if event == CMARK_EVENT_ENTER { renderer.enter(node) } else { renderer.exit(node) }
-                guard renderer.length >= size, cmark_node_parent(node) == root,
+                guard !Task.isCancelled else { isActive = false; return false }
+                if event == CMARK_EVENT_ENTER, cmark_node_get_type(node) == CMARK_NODE_CODE_BLOCK {
+                    let text = CMark.literal(node)
+                    if text.utf8.count > 16_384 {
+                        target = size
+                        isActive = renderer.longCode(text, node: node, emit: emit)
+                        return isActive
+                    }
+                    let (line, end) = renderer.lines(node)
+                    renderer.code(text, line: line, endLine: end)
+                } else if event == CMARK_EVENT_ENTER { renderer.enter(node) } else { renderer.exit(node) }
+                // 布局仍按百行独立分表。多个小表合并一次交付，避免每百行都触发
+                // NSTextStorage 失效与重排。短单元格按段落数限量，长文本另外限长。
+                if renderer.isLargeTable, renderer.table != nil, renderer.tableRow == Self.tableRows,
+                   event == CMARK_EVENT_EXIT,
+                   renderer.paragraphs.count >= size || renderer.length >= 128 << 10 {
+                    target = size
+                    isActive = emit(renderer.flush())
+                    return isActive
+                }
+                guard renderer.length >= target, cmark_node_parent(node) == root, cmark_node_next(node) != nil,
                       event == CMARK_EVENT_EXIT || cmark_node_first_child(node) == nil else { return true }
+                target = size
                 isActive = emit(renderer.flush())
                 return isActive
             }
-            if isActive { _ = emit(renderer.flush()) }
+            if isActive {
+                var last = renderer.flush()
+                last.isLast = true
+                _ = emit(last)
+            }
         }
     }
 
@@ -111,9 +137,6 @@ struct MarkdownRenderer {
             headingLevel = Int(cmark_node_get_heading_level(node))
             beginParagraph()
         case CMARK_NODE_PARAGRAPH: beginParagraph()
-        case CMARK_NODE_CODE_BLOCK:
-            let (line, end) = lines(node)
-            code(CMark.literal(node), line: line, endLine: end)
         case CMARK_NODE_HTML_BLOCK: html(node)
         case CMARK_NODE_THEMATIC_BREAK: rule(node)
         case CMARK_NODE_TEXT: append(CMark.literal(node))
@@ -349,6 +372,47 @@ struct MarkdownRenderer {
     private mutating func emptyItem(_ node: CMark.Node) {
         beginParagraph()
         endParagraph(node, after: 3)
+    }
+
+    /// NSTextBlock 会强制排完整块。长代码改用等宽段落，按真实 LF 建锚点，
+    /// 每批只交付一小段，不在文本中插入换行或省略符。
+    private mutating func longCode(_ text: String, node: CMark.Node, emit: (MarkdownSegment) -> Bool) -> Bool {
+        let (first, end) = lines(node)
+        if marker != nil { beginParagraph(); finish(style(), line: first, endLine: first) }
+        if length > 0 && !emit(flush()) { return false }
+        var fence: Int32 = 0, offset: Int32 = 0, character: CChar = 0
+        let fenced = cmark_node_get_fenced(node, &fence, &offset, &character) != 0
+        var line = first + (fenced ? 1 : 0)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.headIndent = CGFloat(depth + quotes.count) * Self.indent + 10
+        paragraph.firstLineHeadIndent = paragraph.headIndent
+        paragraph.lineSpacing = 2
+        paragraph.defaultTabInterval = 30
+        paragraph.tabStops = []
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+            .foregroundColor: NSColor.labelColor, .backgroundColor: NSColor.quaternarySystemFill,
+            .paragraphStyle: paragraph,
+        ]
+        let source = text as NSString
+        var start = 0, cursor = 0
+        while cursor < source.length {
+            if Task.isCancelled { return false }
+            let newline = source.range(of: "\n", options: .literal, range: NSRange(location: cursor, length: source.length - cursor))
+            let next = newline.location == NSNotFound ? source.length : NSMaxRange(newline)
+            anchors.append(.init(location: cursor - start, length: next - cursor, line: min(line, end), endLine: min(line, end)))
+            line += 1
+            cursor = next
+            if cursor - start >= 12_288 || cursor == source.length {
+                let part = source.substring(with: NSRange(location: start, length: cursor - start))
+                let segment = MarkdownSegment(text: NSAttributedString(string: part, attributes: attributes), anchors: anchors)
+                guard emit(segment) else { return false }
+                anchors = []
+                start = cursor
+            }
+        }
+        spacer(line: end)
+        return true
     }
 
     private mutating func code(_ text: String, line: Int, endLine: Int, muted: Bool = false) {

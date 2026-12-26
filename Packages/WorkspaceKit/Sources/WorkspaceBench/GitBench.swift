@@ -37,17 +37,23 @@ func runGitBench() async throws {
             try await body()
             samples.append((ContinuousClock.now - start) / .milliseconds(1))
         }
-        print(String(format: "\(title)　中位数 %.0f ms，P95 %.0f ms（%d 次）", percentile(samples, 0.5), percentile(samples, 0.95), runs))
+        print(String(format: "\(title)　首次 %.2f ms，中位数 %.2f ms，P95 %.2f ms，最大 %.2f ms（%d 次）",
+                     samples[0], percentile(samples, 0.5), percentile(samples, 0.95), samples.max()!, runs))
     }
     func page(_ skip: Int, _ count: Int) async throws {
         let snapshot = try await repository.snapshot()
         var graph = GitGraph()
-        for commit in try await repository.log(GitLogQuery(), tips: snapshot.tips(.all), skip: skip, count: count) { _ = graph.append(commit) }
+        let page = try await repository.log(GitLogQuery(), tips: snapshot.tips(.all), skip: skip, count: count)
+        precondition(page.count == count)
+        for commit in page { _ = graph.append(commit) }
     }
     try await measure("引用与首 100 条日志", 30) { try await page(0, 100) }
     try await measure("引用与首 200 条日志", 30) { try await page(0, 200) }
     try await measure("第 5 万条起的 200 条", 5) { try await page(50_000, 200) }
-    try await measure("五万文件的工作树状态", 10) { _ = try await repository.status() }
+    try await measure("五万文件的工作树状态", 10) {
+        let status = try await repository.status()
+        precondition(status.changes.isEmpty && !status.isTruncated && status.branch == "main")
+    }
     var query = GitLogQuery()
     query.text = "不存在的内容"
     let tips = try await repository.snapshot().tips(.all)

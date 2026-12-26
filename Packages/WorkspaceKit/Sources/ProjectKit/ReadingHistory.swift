@@ -70,6 +70,71 @@ final class ReadingHistory {
 @MainActor @Observable
 final class DiffPosition {
     private var request = FileViewerModel.Jump(line: 1)
+    var prefersSplit = false
+    private(set) var progress: String?
+
+    func waitForDiff() async {
+        progress = nil
+        do {
+            try await Task.sleep(for: .milliseconds(120))
+            progress = "正在读取差异"
+            try await Task.sleep(for: .milliseconds(880))
+            progress = "正在等待 Git 返回并处理文件差异"
+        } catch { return }
+    }
+
+    private(set) var columns: SplitDiff?
+    @ObservationIgnored private weak var viewed: CodeContent?
+
+    func prepareColumns(_ content: CodeContent) async {
+        guard viewed === content, columns == nil, let lines = content.diff, let layout = content.layout else { return }
+        let prepared = await Task.detached(priority: .userInitiated) { SplitDiff(lines: lines, layout: layout) }.value
+        if !Task.isCancelled && viewed === content { columns = prepared }
+    }
+    private(set) var activeHunk = 0
+    @ObservationIgnored private var hunks: [Int] = []
+
+    func update(_ content: CodeContent, previous: CodeContent? = nil) {
+        viewed = content
+        columns = nil
+        hunks = content.layout?.hunks ?? []
+        // 同文件刷新时先寻找同一行内容。多个候选取靠近原位置的一处。
+        if let previous, let old = previous.diff, let rows = content.diff, old.indices.contains(line - 1) {
+            let anchor = old[line - 1]
+            // 有界寻找，避免刷新时在主线程遍历十万行。
+            if anchor.kind != .hunk {
+                let range = rows.indices.clamped(to: max(0, line - 257)..<(line + 256))
+                if let i = range.lazy.filter({ rows[$0].kind == anchor.kind && rows[$0].text == anchor.text })
+                    .min(by: { abs($0 + 1 - line) < abs($1 + 1 - line) }) {
+                    line = i + 1
+                }
+            }
+        }
+        line = min(line, max(content.lineCount, 1))
+        request = .init(line: line)
+        trackHunk()
+        onScroll?()
+    }
+
+    private func trackHunk() {
+        var low = 0, high = hunks.count
+        while low < high {
+            let mid = (low + high) / 2
+            if hunks[mid] <= line { low = mid + 1 } else { high = mid }
+        }
+        let hunk = max(0, low - 1)
+        if hunk != activeHunk { activeHunk = hunk }
+    }
+
+    func moveHunk(_ delta: Int) {
+        let index = activeHunk + delta
+        guard hunks.indices.contains(index) else { return }
+        activeHunk = index
+        line = hunks[index]
+        request = .init(line: line, highlight: true)
+        onScroll?()
+    }
+
     // 同一请求在已挂载的视图中只执行一次，重新挂载时从最近滚动位置开始。
     var jump: FileViewerModel.Jump {
         var jump = request
@@ -83,19 +148,28 @@ final class DiffPosition {
     func reset(line: Int = 1, expanded: Bool = false) {
         self.line = line
         self.expanded = expanded
+        progress = nil
+        viewed = nil
+        columns = nil
+        hunks = []
+        activeHunk = 0
         request = .init(line: line)
     }
 
     func scrolled(_ value: Double) {
         line = max(1, Int(value))
+        trackHunk()
         onScroll?()
     }
 }
 
 extension ProjectWindowModel {
-    public var canGoBack: Bool { canNavigate(forward: false) }
+    public var canGoBack: Bool { (view == .git && reviewSource != nil) || canNavigate(forward: false) }
     public var canGoForward: Bool { canNavigate(forward: true) }
-    public func goBack() { navigate(forward: false) }
+    public func goBack() {
+        if view == .git && reviewSource != nil { reviewSource = nil; return }
+        navigate(forward: false)
+    }
     public func goForward() { navigate(forward: true) }
 
     private func canNavigate(forward: Bool) -> Bool {
@@ -155,6 +229,7 @@ extension ProjectWindowModel {
                   let change = status.changes.first(where: { $0.id == id }) else { return nil }
             return {
                 self.show(.changes)
+                if !self.visibleChanges(in: change.area, status: status).contains(change) { self.changeFilter = "" }
                 self.selectedChange = id
                 self.changes.show(change, restoring: entry)
             }
@@ -189,6 +264,7 @@ extension ProjectWindowModel {
         }
         if let viewer { recordFile(viewer, visit: true) }
         show(.changes)
+        changeFilter = ""
         show(current)
     }
 
@@ -206,7 +282,7 @@ extension ProjectWindowModel {
         return change.area != .staged || session.status?.changes.contains { $0.path == change.path && $0.area != .staged } == false
     }
 
-    func viewSource(_ change: GitFileChange, line: GitDiff.Line? = nil, historical: Bool = false) {
+    func viewSource(_ change: GitFileChange, line: GitDiff.Line? = nil, historical: Bool = false, expected: ProjectFiles.Identity? = nil) {
         guard !isPinned else { history.notice = "请先取消固定，再查看文件"; return }
         guard let name = ProjectFiles.relative(session.absolutePath(change.path), in: session.path) else {
             history.notice = "文件不在当前项目内，请打开对应项目"
@@ -233,7 +309,7 @@ extension ProjectWindowModel {
                     return file
                 }.value
                 guard !Task.isCancelled else { return }
-                guard file.isCurrent(in: root), session.repository != nil,
+                guard file.isCurrent(in: root), expected == nil || file.identity == expected, session.repository != nil,
                       historical ? log.file == change : session.status?.changes.contains(change) == true,
                       target?.new == nil || mapsToWorktree(change) else {
                     history.notice = "文件或变更已失效，请刷新后重试"

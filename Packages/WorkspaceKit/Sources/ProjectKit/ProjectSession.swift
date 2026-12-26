@@ -37,7 +37,22 @@ public final class ProjectSession: Identifiable {
     public private(set) var isTrusted: Bool
     public private(set) var repository: GitRepository?
     public private(set) var snapshot = GitSnapshot()
-    public private(set) var status: GitStatus?
+    private(set) var refsReadAt: Date?
+    private(set) var fetchedAt: Date?
+
+    func didFetch() { fetchedAt = Date() }
+    public private(set) var status: GitStatus? {
+        didSet {
+            let changes = status?.changes ?? []
+            changedPaths = Set(changes.map(\.path)).count
+            conflicts = changes.count { $0.area == .conflicted }
+            for observer in statusObservers.values { observer() }
+        }
+    }
+    public private(set) var changedPaths = 0
+    public private(set) var conflicts = 0
+    public private(set) var refreshingStatus = false
+    public private(set) var lostRepository = false
     public private(set) var isLoaded = false
     public private(set) var problem: String?
     /// 正在执行的写操作。非空时禁用其他写操作。
@@ -56,6 +71,7 @@ public final class ProjectSession: Identifiable {
     @ObservationIgnored private var operationTask: Task<Void, Never>?
     @ObservationIgnored var followUp: (@MainActor () -> Void)?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored var statusObservers: [ObjectIdentifier: () -> Void] = [:]
     @ObservationIgnored private var observers: [ObjectIdentifier: ([String], Bool) -> Void] = [:]
 
     public nonisolated var id: String { path }
@@ -147,6 +163,7 @@ public final class ProjectSession: Identifiable {
         }
         do {
             repository = try await GitRepository.open(URL(fileURLWithPath: path, isDirectory: true), client: client, trusted: isTrusted)
+            if repository != nil { lostRepository = false }
             problem = nil
         } catch {
             repository = nil
@@ -235,7 +252,11 @@ public final class ProjectSession: Identifiable {
 
     private func load(_ refresh: Refresh) async {
         guard let repository else { return }
+        let updating = refresh.contains(.status) && repository.isTrusted
+        if updating { refreshingStatus = true }
+        defer { if updating { refreshingStatus = false } }
         guard FileManager.default.fileExists(atPath: repository.gitDirectory.path) else {
+            lostRepository = true
             // 仓库已被删除。重新识别会再次载入，不能在本次载入内等待它。
             self.repository = nil
             snapshot = GitSnapshot()
@@ -244,13 +265,21 @@ public final class ProjectSession: Identifiable {
             return
         }
         do {
-            // 状态需要读取全部受控文件，先显示引用。
+            // 同一轮中两份只读结果互不依赖。大仓库仍先显示引用，未信任时不读工作树。
+            async let pendingStatus: GitStatus? = updating ? repository.status() : nil
             if refresh.contains(.refs) {
                 let latest = try await repository.snapshot()
-                if latest != snapshot { snapshot = latest }
+                if latest != snapshot {
+                    if latest.remotes != snapshot.remotes || latest.currentRef?.upstream != snapshot.currentRef?.upstream { fetchedAt = nil }
+                    snapshot = latest
+                }
+                refsReadAt = Date()
             }
-            if refresh.contains(.status), repository.isTrusted {
-                let latest = try await repository.status()
+            if var latest = try await pendingStatus {
+                // 两个进程之间可能发生外部切换，避免较早的状态覆盖较新的引用。
+                if refresh.contains(.refs), latest.head != snapshot.head || latest.branch != snapshot.branch {
+                    latest = try await repository.status()
+                }
                 if latest != status {
                     status = latest
                     commit.reconcile(latest)
@@ -274,7 +303,10 @@ public final class ProjectSession: Identifiable {
     func observe(_ owner: AnyObject, _ handler: @escaping (_ directories: [String], _ recursive: Bool) -> Void) {
         observers[ObjectIdentifier(owner)] = handler
     }
-    func stopObserving(_ owner: AnyObject) { observers[ObjectIdentifier(owner)] = nil }
+    func stopObserving(_ owner: AnyObject) {
+        observers[ObjectIdentifier(owner)] = nil
+        statusObservers[ObjectIdentifier(owner)] = nil
+    }
 
     // MARK: 信任
 
@@ -296,14 +328,18 @@ public final class ProjectSession: Identifiable {
 
     /// 执行写操作并在结束后按仓库实际状态刷新，无论成功、失败或取消。
     /// 只做核对的步骤传 `refreshes: false`。
-    func perform(_ title: String, refreshes: Bool = true, _ body: @escaping @MainActor (GitRepository) async throws -> ProjectNotice?) {
+    func perform(_ title: String, checking checked: GitRepository? = nil, refreshes: Bool = true, _ body: @escaping @MainActor (GitRepository) async throws -> ProjectNotice?) {
         guard activity == nil, let repository, repository.isTrusted else { return }
+        if let checked, checked.gitDirectory != repository.gitDirectory || checked.worktree != repository.worktree {
+            notice = GitText.describe(GitWriteError.changed)
+            return
+        }
         activity = title
         notice = nil
         operationTask = Task {
             var result: ProjectNotice?
-            do { result = try await body(repository) } catch { result = GitText.describe(error) }
-            if refreshes { await reload(.all) }
+            do { result = try await body(checked ?? repository) } catch { result = GitText.describe(error) }
+            if refreshes || result?.level == .attention { await reload(.all) }
             notice = result
             activity = nil
             operationTask = nil

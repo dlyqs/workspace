@@ -6,7 +6,7 @@ public final class ReaderView: NSView {
     private static let readableWidth: CGFloat = 720
     /// 不超过此长度时从头连续排版，位置精确，改变宽度时重排约需 0.1 秒以内。
     /// 更长的文档只排可见部分，跳转位置可能相差几段。
-    static let exactLength = 128 << 10
+    nonisolated static let exactLength = 128 << 10
 
     let textView: ReaderTextView
     private let scroll = NSScrollView()
@@ -64,6 +64,14 @@ public final class ReaderView: NSView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
+    isolated deinit {
+        // 本视图独占这套 TextKit 对象。最后断开两端，避免空布局随开关次数累积。
+        if let layout = textView.layoutManager, let storage = layout.textStorage {
+            layout.removeTextContainer(at: 0)
+            storage.removeLayoutManager(layout)
+        }
+    }
+
     public override var isFlipped: Bool { true }
     public var focusView: NSView { textView }
 
@@ -107,6 +115,7 @@ public final class ReaderView: NSView {
     /// 旧内容保留到 `line` 所在的部分排好后再替换，避免刷新时闪烁或跳动。
     public func load(_ source: MarkdownSource, resources: MarkdownResources, at line: Double) {
         task?.cancel()
+        pendingLine = nil
         isComplete = false
         let isExact = source.text.utf8.count <= Self.exactLength
         let (stream, continuation) = AsyncStream.makeStream(of: MarkdownSegment.self)
@@ -129,27 +138,59 @@ public final class ReaderView: NSView {
                         continue
                     }
                     waiting.append(segment)
-                    if let last = segment.anchors.last, Double(last.endLine) >= line {
+                    let target = self.pendingLine ?? line
+                    if let last = segment.anchors.last, Double(last.endLine) >= target || (!isExact && !self.isReady) {
                         isShown = true
-                        self.replace(waiting, at: line, isExact: isExact)
+                        self.replace(waiting, at: target, isExact: isExact)
                         waiting = []
                     }
                 }
                 guard let self, !Task.isCancelled else { return }
-                if !isShown { self.replace(waiting, at: line, isExact: isExact) }
                 self.isComplete = true
+                if !isShown { self.replace(waiting, at: self.pendingLine ?? line, isExact: isExact) }
+                if let pending = self.pendingLine { self.scroll(toLine: pending) }
             } onCancel: { work.cancel() }
         }
     }
 
-    public func cancel() { task?.cancel() }
+    public func cancel() { task?.cancel(); reflow?.cancel() }
     public func finishLoading() async { await task?.value }
+
+    /// 视图拆除时释放正文。仅取消加载或切换模式时仍保留原文和选区。
+    public func close() {
+        cancel()
+        pendingLine = nil
+        pin = nil
+        anchors = []
+        isReady = false
+        isComplete = false
+        // TextKit 的布局管理器可能在视图消失后继续持有表格和段落属性。
+        textView.layoutManager?.backgroundLayoutEnabled = false
+        isScrolling = true
+        clearStorage()
+        isScrolling = false
+    }
+
+    private func clearStorage() {
+        if let storage = textView.textStorage as? ReaderStorage {
+            storage.reset()
+        } else {
+            textView.textStorage?.setAttributedString(NSAttributedString())
+        }
+    }
 
     private func replace(_ segments: [MarkdownSegment], at line: Double, isExact: Bool) {
         let kept = SelectionKeeper(textView)
         anchors = []
         isScrolling = true
-        textView.textStorage?.setAttributedString(NSAttributedString())
+        // 完整交付的单段不需要追加，原生存储可避免逐格查询表格属性。
+        // 是否需要连续布局仍按原文大小决定，独立于存储方式。
+        let needsParts = !isExact && !(segments.count == 1 && segments[0].isLast)
+        if (textView.textStorage is ReaderStorage) != needsParts {
+            textView.layoutManager?.replaceTextStorage(needsParts ? ReaderStorage() : NSTextStorage())
+        } else {
+            clearStorage()
+        }
         textView.layoutManager?.allowsNonContiguousLayout = !isExact
         // 长文档空闲时继续排完全文会占用大量内存。
         textView.layoutManager?.backgroundLayoutEnabled = isExact
@@ -160,8 +201,8 @@ public final class ReaderView: NSView {
         textView.sizeToFit()
         isScrolling = false
         isReady = true
-        onReady?()
         scroll(toLine: line)
+        onReady?()
     }
 
     private func append(_ segments: [MarkdownSegment]) {
@@ -169,7 +210,8 @@ public final class ReaderView: NSView {
         storage.beginEditing()
         for segment in segments {
             let base = storage.length
-            storage.append(segment.text)
+            if let batched = storage as? ReaderStorage { batched.appendPart(segment.text) }
+            else { storage.append(segment.text) }
             segment.text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: segment.text.length)) { value, _, _ in
                 // 未设置时系统会返回自动生成的单元格，不能以是否为空判断。
                 if let image = value as? ReaderImage, !(image.attachmentCell is ReaderImageCell) { image.attachmentCell = ReaderImageCell(image) }
@@ -177,7 +219,9 @@ public final class ReaderView: NSView {
             anchors += segment.anchors.map { .init(location: $0.location + base, length: $0.length, line: $0.line, endLine: $0.endLine) }
         }
         storage.endEditing()
-        if let pendingLine { scroll(toLine: pendingLine) }
+        if let pendingLine, let last = anchors.last, pendingLine <= Double(last.endLine) {
+            scroll(toLine: pendingLine)
+        }
     }
 
     @objc private func imageLoaded() { textView.needsDisplay = true }
@@ -223,7 +267,8 @@ public final class ReaderView: NSView {
 
     public func scroll(toLine line: Double) {
         guard let last = anchors.last else { pendingLine = line; return }
-        pendingLine = !isComplete && line > Double(last.endLine) ? line : nil
+        if !isComplete && line > Double(last.endLine) { pendingLine = line; return }
+        pendingLine = nil
         guard let layout = textView.layoutManager, let container = textView.textContainer else { return }
         let wasScrolling = isScrolling
         isScrolling = true

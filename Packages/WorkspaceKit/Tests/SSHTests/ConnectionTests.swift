@@ -29,12 +29,12 @@ private struct Sandbox {
     func path(_ name: String) -> String { root.appendingPathComponent(name).path }
     var command: SSHCommand {
         SSHCommand(extraArguments: ["-F", "none", "-o", "UserKnownHostsFile=\(path("known_hosts"))",
-                                    "-o", "GlobalKnownHostsFile=/dev/null"])
+                                    "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityAgent=none"])
     }
-    func makeKey(_ name: String) async throws -> String {
+    func makeKey(_ name: String, passphrase: String = "") async throws -> String {
         let process = try ChildProcess(
             executable: URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
-            arguments: ["-q", "-t", "ed25519", "-N", "", "-f", path(name)],
+            arguments: ["-q", "-t", "ed25519", "-N", passphrase, "-f", path(name)],
             environment: ["PATH": "/usr/bin:/bin"], currentDirectory: root)
         #expect(await process.waitForExit() == 0)
         return path(name)
@@ -77,11 +77,50 @@ private func makeSession(_ sandbox: Sandbox, port: Int, user: String, authentica
         UsePAM no
         StrictModes no
         PasswordAuthentication no
+        KbdInteractiveAuthentication no
+        PermitUserRC no
+        DisableForwarding yes
+        SetEnv HOME=\(sandbox.root.path) ZDOTDIR=\(sandbox.root.path)
+        ForceCommand cd '\(sandbox.root.path)' && echo ready && exec /bin/sh -f
         """
         let file = sandbox.path("sshd_config")
         try Data(config.utf8).write(to: URL(fileURLWithPath: file))
         return try ChildProcess(executable: URL(fileURLWithPath: "/usr/sbin/sshd"), arguments: ["-D", "-f", file],
                                 environment: ["PATH": "/usr/bin:/bin"], currentDirectory: sandbox.root)
+    }
+
+    @Test func authenticationFailureAndCancellationAreLocalToOneAttempt() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        let client = try await sandbox.makeKey("client", passphrase: "test-only")
+        let host = try await sandbox.makeKey("host")
+        let port = Int.random(in: 42000..<60000)
+        let server = try startServer(sandbox, port: port, hostKey: host)
+        try await Task.sleep(for: .milliseconds(400))
+        let answers = Answers()
+        let session = makeSession(sandbox, port: port, user: NSUserName(), authentication: .key(path: client), answers: answers)
+        var seen: [SSHSession.State] = []
+        session.onStateChange = { seen.append($0) }
+        answers.typed = "incorrect"
+        await session.connect()
+        #expect(await wait { session.state == .ended(code: 255) })
+        #expect(seen.contains(.connecting) && seen.contains(.verifyingHost) && seen.contains(.authenticating))
+        #expect(!session.cancelled && !session.isActive && !session.terminal.text.contains("incorrect"))
+        answers.typed = nil
+        await session.connect()
+        #expect(await wait { session.state == .ended(code: 255) })
+        #expect(session.cancelled && session.summary == "已取消连接")
+        answers.typed = "test-only"
+        await session.connect()
+        #expect(await wait { session.terminal.text.contains("ready") && session.state == .running })
+        #expect(!session.cancelled && !session.terminal.text.contains("test-only"))
+        // 模拟服务端异常结束会话，保留输出与退出码，等待用户重连。
+        session.terminal.send("exit 42\n")
+        #expect(await wait { session.state == .ended(code: 42) })
+        #expect(!session.isActive && !session.cancelled && session.summary == "已断开")
+        #expect(session.terminal.text.contains("ready"))
+        await session.close()
+        await server.shutdown(grace: .zero)
     }
 
     @Test func verifiesHostOnceThenBlocksChangedKey() async throws {

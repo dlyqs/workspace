@@ -150,6 +150,7 @@ extension ProjectWindows {
             desk.showTextSearch = { _ = palette.make($0, text: true) }
             desk.onLayoutChange = { palette.checkOrigin() }
             projects.open(box.project.path)
+            projects.current?.select(.terminal)
             let id = try #require(desk.focusedPanel), panel = try #require(desk.content(id) as? ProjectPanel)
             let window = try #require(panel.view.window), terminal = try #require(panel.terminal), before = try #require(pid(panel))
             window.layoutIfNeeded()

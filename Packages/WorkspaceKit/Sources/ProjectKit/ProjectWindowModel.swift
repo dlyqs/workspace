@@ -61,6 +61,19 @@ public final class ProjectWindowModel {
     @ObservationIgnored private var closers: [() -> Void] = []
 
     var selectedChange: GitFileChange.ID?
+    var changeFilter = ""
+    var reviewSource: ReviewSource?
+
+    func visibleChanges(in area: GitFileChange.Area, status: GitStatus) -> [GitFileChange] {
+        status.changes.filter { change in
+            change.area == area && (changeFilter.isEmpty || change.path.localizedStandardContains(changeFilter)
+                || change.originalPath?.localizedStandardContains(changeFilter) == true)
+        }
+    }
+    /// 切换列表不应为了显示位置而首次加载 Git 视图。
+    public var reviewPath: String? { section == .changes ? selectedChange?.path : nil }
+    var showsCommitForm = false
+    static let reviewOrder: [GitFileChange.Area] = [.conflicted, .unstaged, .staged, .untracked]
     var treeSelection: String?
     /// 需要滚动到的行，界面处理后清除。
     var revealed: String?
@@ -232,6 +245,7 @@ public final class ProjectWindowModel {
         guard session.repository != nil else { return }
         guard canShow(.git) else { return host.open(ProjectPane(path: session.path, view: .git, section: section)) }
         history.task?.cancel()
+        reviewSource = nil
         self.section = section
         gitList.isOpen = false
         if view != .git { select(.git) } else { host.changed() }
@@ -355,15 +369,39 @@ public final class ProjectWindowModel {
     /// 顺序与提交列表一致。同一路径的暂存、未暂存条目分别导航。
     func adjacentChange(_ step: Int) -> GitFileChange? {
         guard let status = session.status, session.isTrusted else { return nil }
-        let ordered = GitFileChange.Area.allCases.flatMap { status.changes(in: $0) }
+        let ordered = Self.reviewOrder.flatMap { visibleChanges(in: $0, status: status) }
         guard let index = ordered.firstIndex(where: { $0.id == changes.change?.id }) else {
             return step > 0 ? ordered.first : ordered.last
         }
         return ordered.indices.contains(index + step) ? ordered[index + step] : nil
     }
 
+    /// 从项目徽标进入。状态可能在按下与松开之间刷新，始终重查实际版本。
+    public func reviewChanges() {
+        guard session.repository?.isTrusted == true, canShow(.git), let status = session.status else { return }
+        show(.changes)
+        showsCommitForm = false
+        changeFilter = ""
+        let last = selectedChange ?? changes.change?.id
+        if let change = status.changes.first(where: { $0.id == last }) ?? Self.reviewOrder.lazy.compactMap({ area in
+            status.changes.first { $0.area == area }
+        }).first {
+            show(change)
+        } else {
+            changes.statusChanged()
+            selectedChange = nil
+        }
+    }
+
+    public func moveInReview(_ step: Int) -> Bool {
+        guard view == .git, section == .changes, reviewSource == nil, session.isTrusted else { return false }
+        if let next = adjacentChange(step) { show(next) }
+        return true
+    }
+
     func show(_ change: GitFileChange) {
         guard session.isTrusted else { return }
+        reviewSource = nil
         selectedChange = change.id
         gitList.isOpen = false
         if changes.change != change { changes.show(change) }

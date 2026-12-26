@@ -29,6 +29,18 @@ public struct GitFileChange: Identifiable, Hashable, Sendable {
     }
 
     public var id: ID { ID(area: area, path: path) }
+    /// 检查状态扫描和差异读取之间索引是否变化。纯改名或权限变化没有 index 行。
+    public func matchesIndex(in diff: GitDiff) -> Bool {
+        let ids = signature.split(separator: " ")
+        switch area {
+        case .staged where ids.count == 4:
+            return diff.oldBlob.map { $0 == ids[2] } != false && diff.newBlob.map { $0 == ids[3] } != false
+        case .unstaged where ids.count == 2:
+            return diff.oldBlob.map { $0 == ids[1] } != false
+        default: return true
+        }
+    }
+
     /// 重命名同时涉及新旧两个路径，提交和暂存时必须一起处理。
     public var paths: [String] { [path] + (kind == .renamed ? [originalPath].compactMap { $0 } : []) }
 }

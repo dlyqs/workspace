@@ -25,7 +25,7 @@ public final class TerminalSession {
     private let guardian: TerminalGuardian
     private var device: dev_t?
     private var scrollback = 0
-    private var isAwaitingOutput = false
+    private var outputRequest = 0
 
     public init(font: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)) {
         var options = TerminalOptions.default
@@ -34,8 +34,12 @@ public final class TerminalSession {
         // 终端内图片按屏幕计费，默认上限过大。
         options.kittyGraphics.storageLimitBytesPerScreen = 32 << 20
         scrollback = options.scrollback
-        view = LocalProcessTerminalView(
+        view = WorkspaceTerminalView(
             frame: CGRect(x: 0, y: 0, width: 640, height: 400), font: font, options: options)
+        view.minimumContrastRatio = 4.5
+        view.caretViewTracksFocus = true
+        view.selectedTextBackgroundColor = .selectedTextBackgroundColor
+        view.selectedTextForegroundColor = .selectedTextColor
         guardian = TerminalGuardian(view: view)
         view.terminalDelegate = guardian
         view.processDelegate = guardian
@@ -70,15 +74,16 @@ public final class TerminalSession {
 
     /// 下一次收到程序输出时在主线程调用一次。
     public func onNextOutput(_ body: @escaping @MainActor () -> Void) {
+        outputRequest &+= 1
+        let request = outputRequest
         view.setProcessOutputHandler { [weak self] in
             DispatchQueue.main.async {
-                guard let self, self.isAwaitingOutput else { return }
-                self.isAwaitingOutput = false
+                guard let self, self.outputRequest == request else { return }
+                self.outputRequest &+= 1
                 self.view.setProcessOutputHandler(nil)
                 body()
             }
         }
-        isAwaitingOutput = true
     }
 
     /// 前台正在运行的程序名。停在 shell 提示符时为 nil。
@@ -191,7 +196,9 @@ final class TerminalGuardian: TerminalViewDelegate, LocalProcessTerminalViewDele
     }
     func send(source: TerminalView, data: ArraySlice<UInt8>) { view.send(source: source, data: data) }
     func setTerminalTitle(source: TerminalView, title: String) { session?.titleChanged(title) }
-    func scrolled(source: TerminalView, position: Double) {}
+    func scrolled(source: TerminalView, position: Double) {
+        (source as? WorkspaceTerminalView)?.updateScrollIndicator(position: position)
+    }
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func progressReport(source: TerminalView, report: Terminal.ProgressReport) {}

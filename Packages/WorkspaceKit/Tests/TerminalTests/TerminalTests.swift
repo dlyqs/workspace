@@ -153,3 +153,83 @@ private func openDescriptors() -> Int { (try? FileManager.default.contentsOfDire
         #expect(TerminalSession.scrollbackLines(columns: 1000) * 1000 * 16 <= TerminalSession.maximumScrollbackBytes)
     }
 }
+
+extension TerminalSessions {
+    @Test func readingOutputWhileTheProcessKeepsWriting() async throws {
+        let session = TerminalSession()
+        let view = try #require(session.view as? WorkspaceTerminalView)
+        view.suspendsRenderingWhenNotVisible = false
+        let window = NSWindow(contentRect: view.bounds, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.contentView = view
+        let surface = try #require(view.superview)
+        window.appearance = NSAppearance(named: .aqua)
+        window.makeFirstResponder(view)
+        #expect(view.caretViewTracksFocus)
+        let script = """
+        printf '\\033[?2004h'
+        seq 1001 1800
+        read input
+        seq 1801 7000
+        read input
+        """
+        try #require(session.launch(shell(script)))
+        let process = session.state
+        try #require(await wait { session.text.contains("1800") })
+        view.scrollTo(row: 100)
+        let before = view.visibleRowsText(0..<3)
+        #expect(before.first?.hasPrefix("1101") == true)
+        #expect(view.latestButton?.isHidden == false)
+        #expect(view.latestButton?.accessibilityLabel() == "回到最新输出")
+        view.setSelectionRange(start: .init(col: 0, row: 100), end: .init(col: 4, row: 100))
+        #expect(view.getSelection() == "1101")
+        let size = view.font.pointSize
+        view.increaseTerminalFont(nil)
+        #expect(view.font.pointSize == size && view.getSelection() == "1101")
+        session.send("more\n")
+        try #require(await wait { session.text.contains("7000") })
+        #expect(view.visibleRowsText(0..<3) == before && view.getSelection() == "1101")
+        view.selectNone()
+        let original = view.terminalDimensions
+        view.increaseTerminalFont(nil)
+        #expect(view.font.pointSize == size + 1 && view.terminalDimensions.rows < original.rows)
+        #expect(view.visibleRowsText(0..<3) == before)
+        view.decreaseTerminalFont(nil)
+        view.decreaseTerminalFont(nil)
+        #expect(view.font.pointSize == size - 1)
+        view.resetTerminalFont(nil)
+        #expect(view.font.pointSize == size && view.terminalDimensions.cols == original.cols)
+        #expect(view.terminalStateSnapshot().bracketedPasteMode)
+        #expect(view.visibleRowsText(0..<3) == before && window.firstResponder === view && session.state == process)
+        // 隐藏窗口没有正常显示节拍。按实际折叠和恢复路径让 SwiftTerm 提交当前帧。
+        view.isHidden = true
+        view.isHidden = false
+        window.makeFirstResponder(view)
+        for _ in 0..<4 {
+            window.layoutIfNeeded()
+            surface.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let button = try #require(view.latestButton)
+        let point = NSPoint(x: button.frame.midX, y: button.frame.midY)
+        #expect(view.hitTest(point) === button && !button.isHidden)
+        // 浅色窗口里的黑色终端不能透过按钮遮住标签。
+        let backing = try #require(button.bitmapImageRepForCachingDisplay(in: button.bounds))
+        button.cacheDisplay(in: button.bounds, to: backing)
+        let background = try #require(backing.colorAt(x: backing.pixelsWide / 10, y: backing.pixelsHigh / 2))
+        #expect(background.alphaComponent > 0.95)
+        #expect(view.visibleRowsText(0..<3) == before)
+        if let path = ProcessInfo.processInfo.environment["WORKSPACE_RENDER_DIR"] {
+            // 终端的底色由图层绘制。窗口的 cacheDisplay 会漏掉这一层。
+            view.display()
+            let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            let context = try #require(NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext)
+            let layer = try #require(view.layer)
+            layer.render(in: context)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path).appendingPathComponent("scroll.png"))
+        }
+        view.returnToLatest(nil)
+        #expect(view.scrollPosition == 1 && view.latestButton?.isHidden == true)
+        #expect(window.firstResponder === view && session.state == process)
+        await session.close()
+    }
+}

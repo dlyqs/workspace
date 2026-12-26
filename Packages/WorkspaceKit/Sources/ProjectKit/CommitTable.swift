@@ -57,7 +57,10 @@ struct CommitTable: NSViewRepresentable {
         }
         let index = selection.flatMap { id in rows.firstIndex { $0.id == id } } ?? -1
         if table.selectedRow != index {
-            if index >= 0 { table.selectRowIndexes([index], byExtendingSelection: false) } else { table.deselectAll(nil) }
+            if index >= 0 {
+                table.selectRowIndexes([index], byExtendingSelection: false)
+                table.scrollRowToVisible(index)
+            } else { table.deselectAll(nil) }
         }
     }
 

@@ -10,6 +10,8 @@ public struct ProjectRecord: Codable, Equatable, Identifiable, Sendable {
     public var expanded: [String] = []
     /// 上次使用的视图，再次打开时沿用。
     public var view: ProjectView?
+    /// 兼容原有项目记录，仅存放根目录下的相对路径。
+    public var recentFiles: [RecentFile]?
 
     public var id: String { path }
     public var name: String { (path as NSString).lastPathComponent }
@@ -54,6 +56,7 @@ public final class ProjectLibrary {
     }
 
     public func forget(_ path: String) {
+        sessions[path]?.value?.removeRecent(nil)
         records.removeAll { $0.path == path }
         save()
     }

@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Workspace · 项目内查找与同屏工作</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f5f2;color:#1d2631;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{width:min(1140px,92%);margin:0 auto 60px}
+header,section{padding:36px 0;border-bottom:1px solid #d7d9da}
+h1,h2,h3,p,figure{margin:0}
+h1,h2,h3{letter-spacing:-.025em;line-height:1.35}
+h1{font-size:clamp(26px,4vw,42px);margin:16px 0 10px}
+h2{font-size:24px;margin:6px 0 10px}
+h3{font-size:16px;margin:10px 0 6px}
+p,figcaption{color:#515e69}
+section>p{margin-bottom:20px;max-width:60em}
+small,.kicker{font-size:12px;letter-spacing:.05em;color:#566472;font-weight:600}
+.kicker{color:#155ca6}
+.flex,.bar,.path,.line,.row,.foot{display:flex;align-items:center;gap:10px}
+.space{flex:1}
+kbd{font:500 13px -apple-system,BlinkMacSystemFont,sans-serif;display:inline-block;color:#344255;background:#fff;border:1px solid #d3d7dd;border-bottom-width:2px;border-radius:5px;padding:1px 5px;white-space:nowrap}
+.grid,.steps,.evidence{display:grid;gap:22px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.steps,.evidence{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:16px}
+.steps p,figcaption{font-size:14px}
+.figure,.mac{font-size:13px;line-height:1.45;background:white;border:1px solid #c8cdd1;border-radius:12px;overflow:hidden;box-shadow:0 5px 14px #122a4210}
+.figure{align-self:start}
+.line{padding:14px 16px;border-bottom:1px solid #dfE3e7;gap:9px;font-size:17px}
+.scope,.pill{padding:3px 8px;border-radius:6px;background:#e9edf2;color:#354358;white-space:nowrap;font-size:12px}
+.label{color:#687582;font-size:12px;font-weight:600;padding:10px 15px 3px}
+.row{margin:2px 7px;padding:7px 9px;border-radius:5px;line-height:1.35}
+.row div{flex:1;min-width:0}
+.row span{color:#546573;display:block;font-size:12px;overflow-wrap:anywhere}
+.row .flag{flex:0 0 auto;color:#506275}
+.sel{background:#dceaff;color:#084b95}
+.hit{font-weight:650;color:#095bae}
+.foot{flex-wrap:wrap;font-size:12px;border-top:1px solid #e0e4e9;background:#f8f9fa;padding:8px 14px;margin-top:7px;color:#43556b}
+.mac{border-radius:12px;background:#e6e9ed;min-width:830px;padding:0 6px 6px}
+.overflow{overflow-x:auto;padding-bottom:4px}
+.bar{height:37px;padding:0 10px;white-space:nowrap}
+.lights{display:flex;gap:7px;margin-right:12px}
+.lights i{width:11px;height:11px;border-radius:50%;background:#fc645e}
+.lights i:nth-child(2){background:#ffbe32}.lights i:last-child{background:#2bc84d}
+.tab{border-radius:7px 7px 0 0;background:#fff;padding:7px 14px;min-width:150px;align-self:end;font-weight:550}
+.panel{border-radius:7px;background:white;overflow:hidden}
+.tools{font-size:12px;border-bottom:1px solid #d4d9de;background:#fcfcfd;gap:14px}
+.group{display:inline-flex;padding:2px;gap:2px;align-items:center;background:#e9ecf0;border-radius:6px}
+.group span{padding:2px 10px}
+.group .current{background:white;box-shadow:0 1px 3px #0002;border-radius:4px;font-weight:600;color:#0a5199}
+.duo{display:grid;grid-template-columns:55% 45%;min-height:262px}
+.focus{box-shadow:inset 0 0 0 2px #2879ca;background:#fff;position:relative;padding:2px}
+.path{background:#f6f7f9;border-bottom:1px solid #e0e4e8;padding:6px 10px;font-size:12px;color:#4f5e6f}
+.mainfile{display:grid;grid-template-columns:minmax(128px,32%) 1fr}
+.tree{padding:7px 5px;border-right:1px solid #e2e5e9;min-height:222px;background:#fafbfc}
+.tree div{padding:4px 9px;border-radius:4px}
+.code,.term{font:12px/1.8 ui-monospace,"SF Mono",Menlo,monospace}
+.code{padding:8px 0}
+.code div{white-space:pre}
+.code i{display:inline-block;min-width:35px;text-align:right;padding-right:10px;color:#78828e;font-style:normal}
+.diff{border-left:1px solid #c5cbd1}
+.add{background:#def5e6}.del{background:#ffe7e7}
+.soft{color:#697581}
+.term{background:#202731;color:#e1e6ed;padding:10px 15px 18px;min-height:112px;overflow-wrap:anywhere}
+.term b{color:#83e6b0}
+.termbar{background:#303943;color:#f2f5fa;border:none}
+.termbar small{color:#bbd0e2}
+.compact{max-width:440px}
+.compact .bar{gap:8px}
+.compact .group span{padding:3px 7px}
+.compact .code{padding-bottom:28px}
+.rules{align-self:center}
+.rules p{margin-bottom:18px}
+.evidence img{width:100%;border:1px solid #d0d4d7;border-radius:7px;display:block;margin:0 0 10px}
+footer{padding:20px 0;color:#596675;font-size:13px}
+@media(max-width:820px){.grid,.steps,.evidence{grid-template-columns:1fr}.compact{max-width:none}.line{font-size:15px}.steps{gap:9px}section,header{padding:25px 0}}
+@media print{body{background:white}main{width:100%}section,figure,.mac{break-inside:avoid}*{print-color-adjust:exact} .mac{min-width:0}.overflow{overflow:visible}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="flex"><strong>Workspace</strong><span class="space"></span><small>体验计划 · 静态评审图　2026.12.26</small></div>
+<h1>找到文件，和正在跑的终端一起看</h1>
+<p>以同一个「示例项目」为例。前三组图展示建议中的操作结果，末尾是当前版本的离屏实图。图中控件仅作示意。</p>
+</header>
+<section>
+<div class="kicker">01　项目查找</div>
+<h2>双击 Shift，先看到刚看过的文件</h2>
+<p>从项目终端、文件或 Git 进入，右上角始终标出搜索范围。只在当前项目内匹配。用方向键浏览时，背后的工作区保持原样。</p>
+<div class="grid">
+<figure>
+<div class="figure">
+<div class="line"><span class="soft">查找文件名或路径…</span><span class="space"></span><span class="scope">示例项目</span></div>
+<div class="label">最近打开</div>
+<div class="row sel"><div><b>main.swift</b><span>源码/main.swift</span></div><span class="flag">第 5 行</span></div>
+<div class="row"><div><b>说明.md</b><span>文档/安装/说明.md</span></div><span class="flag">阅读</span></div>
+<div class="row"><div><b>main.swift</b><span>工具/导入/main.swift</span></div><span class="flag">第 22 行</span></div>
+<div class="foot">↑ ↓ 选择　↩ 打开　⌘↩ 新标签页　Esc 取消</div>
+</div><figcaption><h3>刚调用</h3>名称相同的文件，靠上级目录区分。首项就是上一次确认打开的文件。</figcaption>
+</figure>
+<figure>
+<div class="figure">
+<div class="line"><b>main.swift:5</b><span class="space"></span><span class="scope">示例项目</span></div>
+<div class="label">项目文件　·　3 项</div>
+<div class="row sel"><div><b class="hit">main.swift</b><span>源码/main.swift</span></div><span class="flag">前往第 5 行</span></div>
+<div class="row"><div><b class="hit">main.swift</b><span>工具/导入/main.swift</span></div><span class="flag">前往第 5 行</span></div>
+<div class="row"><div><b class="hit">main.swift</b><span>测试/样例/main.swift</span></div><span class="flag">前往第 5 行</span></div>
+<div class="foot">↑ ↓ 选择　↩ 打开　⌘↩ 新标签页　Esc 取消</div>
+</div><figcaption><h3>输入文件名和行号后</h3>也可输入「源码/main」直接缩小范围。按回车后打开下面这份源码。</figcaption>
+</figure>
+</div>
+</section>
+<section>
+<div class="kicker">02　同屏工作</div>
+<h2>文件与差异左右对照，下面仍是原来的终端</h2>
+<p>从单视图选择一次「布局 → 文件 + Git + 终端」。打开命中项后，文件获得焦点。Git 保留之前选中的变更，底部继续显示运行输出。</p>
+<div class="overflow">
+<div class="mac">
+<div class="bar"><span class="lights"><i></i><i></i><i></i></span><span class="tab">示例项目</span><span>部署检查</span><span>＋</span><span>新面板</span><span class="space"></span><span>全部标签 ▾</span></div>
+<div class="panel">
+<div class="bar tools"><strong>示例项目</strong><div class="group"><span>终端</span><span class="current">文件</span><span>Git</span></div><span>main ▾</span><span class="space"></span><span>查找文件　⇧⇧</span><span>布局 ▾</span><span>•••　 ⤢　 ×</span></div>
+<div class="duo">
+<div class="focus">
+<div class="path">‹　›　 源码　/　<b>main.swift</b><span class="space"></span><span>第 5 行</span></div>
+<div class="mainfile">
+<div class="tree"><div>⌄　源码</div><div class="sel">　 main.swift　<span class="hit">M</span></div><div>›　工具</div><div>›　文档</div><div>›　测试</div><div>　 未跟踪.txt</div></div>
+<div class="code">
+<div><i>1</i>let value0 = 0</div><div><i>2</i>let value1 = 1</div><div><i>3</i>let value2 = 2</div><div><i>4</i>let value3 = 3</div><div class="sel"><i>5</i>let changed = true</div><div><i>6</i>let value5 = 5</div><div><i>7</i>let value6 = 6</div><div><i>8</i>let value7 = 7</div><div><i>9</i>let value8 = 8</div>
+</div></div>
+</div>
+<div class="diff">
+<div class="path"><b>变更 2</b>　日志<span class="space"></span>变更列表 ▾　　同步 ▾</div>
+<div class="path">源码/main.swift　未暂存<span class="space"></span>＋1 −1</div>
+<div class="code">
+<div class="soft">   @@ -2,7 +2,7 @@</div><div><i>2</i>  let value1 = 1</div><div><i>3</i>  let value2 = 2</div><div><i>4</i>  let value3 = 3</div><div class="del"><i>5</i>− let value4 = 4</div><div class="add"><i>5</i>+ let changed = true</div><div><i>6</i>  let value5 = 5</div><div><i>7</i>  let value6 = 6</div>
+</div>
+</div>
+</div>
+<div class="path termbar"><b>终端</b><small>示例项目</small><span class="space"></span>聚焦 ⌥⌘1　　收起</div>
+<div class="term">$ swift test<br /><span class="soft" style="color:#b3c4d4">Building for debugging…</span><br /><b>✔</b> 读取配置<br />正在运行导入测试…</div>
+</div>
+</div>
+</div>
+<div class="steps">
+<div><h3><kbd>⌥⌘1</kbd> <kbd>⌥⌘2</kbd> <kbd>⌥⌘3</kbd></h3><p>分别去终端、文件、Git。蓝色边框和选中的名称一起标出接收按键的区域。</p></div>
+<div><h3><kbd>⌥⌘0</kbd> 回到上一区域</h3><p>刚从终端跳到源码，就按一次回到原终端。文件和差异不跟着消失。</p></div>
+<div><h3>收起终端</h3><p>暂时把高度让给代码。再展开时恢复原来的会话和高度，正在跑的程序不受影响。</p></div>
+</div>
+</section>
+<section>
+<div class="kicker">03　窄面板</div>
+<h2>空间只够放一列时，保留正在做的事</h2>
+<p>示例为 420 pt 宽、高度足够的项目面板。焦点从文件转到 Git 后，上半区换成差异，底部仍然可见。</p>
+<div class="grid">
+<div class="figure compact">
+<div class="bar tools"><strong>示例项目</strong><div class="group"><span>终端</span><span>文件</span><span class="current">Git</span></div><span class="space"></span><span>•••　 ×</span></div>
+<div class="focus">
+<div class="path"><b>变更 2</b>　日志<span class="space"></span>变更列表 ▾　同步 ▾</div>
+<div class="path">源码/main.swift<span class="space"></span>上一个　下一个</div>
+<div class="code"><div><i>4</i>  let value3 = 3</div><div class="del"><i>5</i>− let value4 = 4</div><div class="add"><i>5</i>+ let changed = true</div><div><i>6</i>  let value5 = 5</div></div>
+</div>
+<div class="path termbar">终端<span class="space"></span>聚焦 ⌥⌘1　收起</div>
+<div class="term">$ swift test<br /><b>✔</b> 读取配置<br /><b>✔</b> 导入示例</div>
+</div>
+<div class="rules">
+<h3>宽度不够就收起对照</h3>
+<p>左右两栏合为一栏，保留当前内容。用「文件 / Git」或快捷键切换。查看相邻变更时，无需逐次打开遮住差异的列表。</p>
+<h3>高度不够再收起下方终端</h3>
+<p>如果正在终端打字，终端优先占满。其余情况保留正在阅读的文件或差异。放宽、拉高后恢复原布局。</p>
+<h3>只改当前项目面板</h3>
+<p>旁边的其他终端、服务器、账号面板和其他标签页都不移动。固定视图继续保持固定。</p>
+</div>
+</div>
+</section>
+<section>
+<div class="kicker">04　现状依据 · ab93c6c</div>
+<h2>哪些地方会增加来回切换</h2>
+<p>以下三张来自原生离屏测试，使用示例数据。点图可看原尺寸。第三张保留了测试中的拖动预览，观察重点是顶部标签。</p>
+<div class="evidence">
+<figure><a href="palette-light.png"><img src="palette-light.png" alt="现有搜索并打开列表，同一项目分成切换和再开两项" /></a><figcaption><h3>⌘P 查找的是工作台对象</h3>可以切换项目或另开一个面板。当前没有按项目内的文件名查找的入口。</figcaption></figure>
+<figure><a href="git-narrow-list-light.png"><img src="git-narrow-list-light.png" alt="420 点宽的 Git 面板，变更列表遮盖了差异的左侧" /></a><figcaption><h3>窄窗用浮层选变更</h3>列表和提交区覆盖了差异的大半宽度。连续看多个文件时要反复展开它。</figcaption></figure>
+<figure><a href="tabs-narrow-dark.png"><img src="tabs-narrow-dark.png" alt="640 点宽的多标签测试窗口，顶部只剩图标，面板内容为占位" /></a><figcaption><h3>多标签失去文字线索</h3>标题栏只剩图标时，很难区分同类标签。建议优先保留当前名称和可搜索的完整列表。</figcaption></figure>
+</div>
+</section>
+<footer>范围、例外、阶段和验收条件见同目录上一级的 ux-plan.md。所有新快捷键为提案，正式绑定前须验证输入法与终端行为。</footer>
+</main>
+</body>
+</html>

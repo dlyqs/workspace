@@ -7,16 +7,24 @@ struct DiffStateView: View {
     let state: DiffState
     let identity: String
     let emptyText: String
+    let position: DiffPosition
+    var onOpenLine: ((GitDiff.Line) -> Void)?
+    var retry: () -> Void
     let loadAll: () -> Void
 
     var body: some View {
         switch state {
         case .empty: ContentUnavailableView(emptyText, systemImage: "doc.text.magnifyingglass").frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .loading: ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-        case let .message(text): Text(text).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .loading: ProgressView("正在读取差异").controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case let .message(text):
+            VStack(spacing: 10) {
+                Text(text).multilineTextAlignment(.center)
+                Button("重新读取差异", action: retry)
+            }.padding(8).frame(maxWidth: .infinity, maxHeight: .infinity)
         case let .text(content, _, isTruncated):
             VStack(spacing: 0) {
-                CodeView(content: content, identity: identity)
+                CodeView(content: content, identity: identity, jump: position.jump,
+                         onScroll: position.scrolled, onOpenLine: onOpenLine)
                 if isTruncated {
                     Divider()
                     HStack {
@@ -34,6 +42,7 @@ private struct PathHeader: View {
     let change: GitFileChange
     let state: DiffState
     var area = false
+    var panel: ProjectWindowModel?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -42,8 +51,28 @@ private struct PathHeader: View {
             if area { Text(GitText.name(change.area)).foregroundStyle(.secondary).fixedSize() }
             Spacer(minLength: 0)
             if case let .text(_, summary, _) = state { Text(summary).monospacedDigit().foregroundStyle(.secondary).fixedSize() }
+            if let panel {
+                let line = area && panel.mapsToWorktree(change) ? firstNewLine : nil
+                let title = line == nil ? "查看当前工作树文件" : "在文件中查看"
+                Button { panel.viewSource(change, line: line, historical: !area) } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Label(title, systemImage: "doc.text.magnifyingglass").fixedSize()
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
+                }
+                .buttonStyle(.borderless).accessibilityLabel(title)
+                .help(line?.new.map { "在文件中查看第 \($0) 行，右键点差异可指定其他新行" } ?? title)
+                .contextMenu {
+                    Button(title) { panel.viewSource(change, line: line, historical: !area) }
+                }
+            }
         }
         .font(.callout).padding(.horizontal, 10).padding(.vertical, 5)
+    }
+
+    private var firstNewLine: GitDiff.Line? {
+        guard case let .text(content, _, _) = state else { return nil }
+        return content.firstAddition
     }
 }
 
@@ -62,14 +91,16 @@ public struct ChangeView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let change = model.change {
-                PathHeader(change: change, state: model.state, area: true)
+                PathHeader(change: change, state: model.state, area: true, panel: model.panel)
                 Divider()
                 if let conflict = model.conflict, change.area == .conflicted {
                     ConflictView(change: change, conflict: conflict, session: model.session, actions: actions) {
                         openExternally(model.session.absolutePath(change.path))
                     }
                 } else {
-                    DiffStateView(state: model.state, identity: "\(change.area)\(change.path)", emptyText: "没有内容") { model.loadAll() }
+                    DiffStateView(state: model.state, identity: "\(change.area)\(change.path)", emptyText: "没有内容",
+                                  position: model.position, onOpenLine: lineAction(change),
+                                  retry: { model.show(change) }) { model.loadAll() }
                 }
             } else {
                 ContentUnavailableView("没有选中的文件", systemImage: "plus.forwardslash.minus", description: Text("从列表中选择文件查看差异。"))
@@ -78,6 +109,11 @@ public struct ChangeView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .onChange(of: model.session.status) { model.statusChanged() }
+    }
+
+    private func lineAction(_ change: GitFileChange) -> ((GitDiff.Line) -> Void)? {
+        guard let panel = model.panel, panel.mapsToWorktree(change) else { return nil }
+        return { panel.viewSource(change, line: $0) }
     }
 }
 
@@ -132,14 +168,16 @@ private struct ConflictView: View {
 /// 只读文件视图。
 public struct FileView: View {
     @Bindable var model: FileViewerModel
+    var panel: ProjectWindowModel?
     /// 顶部显示的路径。为 nil 时只有 Markdown 文件才有顶部栏。
     var title: String?
     var toggleList: (() -> Void)?
 
     public init(model: FileViewerModel) { self.model = model }
 
-    init(model: FileViewerModel, title: String, toggleList: (() -> Void)?) {
+    init(model: FileViewerModel, panel: ProjectWindowModel, title: String, toggleList: (() -> Void)?) {
         self.model = model
+        self.panel = panel
         self.title = title
         self.toggleList = toggleList
     }
@@ -152,15 +190,19 @@ public struct FileView: View {
             }
             Group {
                 switch model.state {
-                case .loading: ProgressView().controlSize(.small)
-                case let .message(text): Text(text).foregroundStyle(.secondary)
+                case .loading: ProgressView("正在读取文件").controlSize(.small)
+                case let .message(text):
+                    VStack(spacing: 10) {
+                        Text(text).multilineTextAlignment(.center)
+                        Button("重新读取") { model.retry() }
+                    }.padding(8)
                 case let .text(content, isTruncated):
                     VStack(spacing: 0) {
                         if let markdown = model.markdown {
                             MarkdownPane(content: content, source: markdown, mode: model.mode, identity: model.path,
-                                         resources: model.resources, jump: model.jump, onLink: { model.follow($0) })
+                                         resources: model.resources, jump: model.jump, onLink: { model.follow($0) }, onScroll: model.scrolled)
                         } else {
-                            CodeView(content: content, identity: model.path)
+                            CodeView(content: content, identity: model.path, jump: model.jump, onScroll: model.scrolled)
                         }
                         if isTruncated {
                             Divider()
@@ -175,11 +217,40 @@ public struct FileView: View {
     }
 
     private var bar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if let toggleList { ListToggle(action: toggleList) }
-            if let title { Text(title).font(.callout).lineLimit(1).truncationMode(.head).help(model.path) }
-            Spacer(minLength: 0)
-            if let markdown = model.markdown {
+            if let panel, let title {
+                if model.isPreview {
+                    Text("预览").foregroundStyle(.secondary)
+                    Text(title).lineLimit(1).truncationMode(.head).help(model.path)
+                    Spacer(minLength: 0)
+                    Button("打开") { panel.showFile(model.path) }
+                    Button("取消预览", systemImage: "xmark") { panel.cancelPreview() }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("取消预览（Esc）")
+                } else {
+                    HistoryButtons(model: panel)
+                    FilePath(model: panel, path: model.path, title: title)
+                    Spacer(minLength: 0)
+                    Menu {
+                        FileActions(model: panel, path: model.path)
+                    } label: { Label("文件操作", systemImage: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("文件操作与 Git 变更")
+                }
+            }
+            if let markdown = model.markdown, !model.isPreview {
+                markdownControls(markdown)
+            }
+        }
+        .font(.callout)
+        .controlSize(.small)
+        .frame(minHeight: 20)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+    }
+
+    private func markdownControls(_ markdown: MarkdownSource) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
                 Menu {
                     ForEach(Array(markdown.headings.prefix(300).enumerated()), id: \.offset) { _, heading in
                         Button(String(repeating: "    ", count: heading.level - 1) + (heading.title.isEmpty ? "（无标题）" : String(heading.title.prefix(60)))) {
@@ -196,12 +267,18 @@ public struct FileView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-            }
+            }.fixedSize()
+            Menu {
+                Picker("显示方式", selection: $model.mode) {
+                    ForEach(MarkdownMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                Divider()
+                ForEach(Array(markdown.headings.prefix(300).enumerated()), id: \.offset) { _, heading in
+                    Button(String(heading.title.prefix(60))) { model.jump(to: heading) }
+                }
+            } label: { Label("显示方式和目录", systemImage: "list.bullet.indent") }
+            .menuStyle(.borderlessButton).fixedSize().help("显示方式和目录")
         }
-        .controlSize(.small)
-        .frame(minHeight: 20)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
     }
 }
 
@@ -251,8 +328,10 @@ public struct GitLogView: View {
             TextField("筛选", text: $model.query.text, prompt: Text("说明或提交编号")).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
             TextField("作者", text: $model.query.author, prompt: Text("作者")).textFieldStyle(.roundedBorder).frame(maxWidth: isNarrow ? 90 : 140)
             Spacer(minLength: 0)
-            if model.isLoading { ProgressView().controlSize(.small) }
+            if model.isLoading { ProgressView("正在读取提交").labelsHidden().controlSize(.small) }
             if let problem = model.problem ?? model.session.problem {
+                Button(action: model.retry) { Image(systemName: "arrow.clockwise") }
+                .accessibilityLabel("重新读取提交").help("重新读取提交")
                 Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).lineLimit(1).help(problem)
             }
         }
@@ -287,12 +366,13 @@ public struct GitLogView: View {
             if let file = model.file {
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        PathHeader(change: file, state: model.diff)
+                        PathHeader(change: file, state: model.diff, panel: model.panel)
                         Button("关闭差异", systemImage: "xmark") { model.select(nil as GitFileChange?) }
                             .labelStyle(.iconOnly).buttonStyle(.borderless).padding(.trailing, 10)
                     }
                     Divider()
-                    DiffStateView(state: model.diff, identity: "\(model.selection ?? "")\(model.parent ?? "")\(file.path)", emptyText: "没有内容") {
+                    DiffStateView(state: model.diff, identity: "\(model.selection ?? "")\(model.parent ?? "")\(file.path)", emptyText: "没有内容",
+                                  position: model.position, retry: { model.select(file) }) {
                         model.select(file, limit: 64 << 20)
                     }
                 }
@@ -322,9 +402,16 @@ public struct GitLogView: View {
 
     @ViewBuilder private var log: some View {
         if model.rows.isEmpty, !model.isLoading, model.session.isLoaded {
-            ContentUnavailableView(
-                model.session.repository == nil ? "不是 Git 仓库" : model.query.isFiltered ? "没有匹配的提交" : "还没有提交", systemImage: "clock")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            let issue = model.problem ?? model.session.problem
+            let filtered = model.query.isFiltered || model.query.scope != .all
+            ContentUnavailableView {
+                Label(issue ?? (filtered ? "没有匹配的提交" : "还没有提交"), systemImage: issue == nil ? "clock" : "exclamationmark.triangle")
+            } actions: {
+                if filtered { Button("清除筛选") { model.query = GitLogQuery() } }
+                if issue != nil {
+                    Button("重试", action: model.retry)
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             CommitTable(rows: model.rows, refs: Dictionary(grouping: snapshot.refs, by: \.commit), head: snapshot.head, branch: snapshot.branch,
                         selection: model.selection, onSelect: { model.select($0 as String?) }, onReachEnd: { model.loadMore() })

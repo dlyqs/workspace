@@ -475,10 +475,53 @@ import WorkspaceCore
 }
 
 @Suite @MainActor struct PanelHeaders {
+    @Test func compactPanelKeepsContextAndWarning() throws {
+        let name = String(repeating: "重名项目与很长的中文标题", count: 6)
+        let source = HeaderStub(name: name, kind: .accounts)
+        let panel = PanelView(panelID: UUID(), content: source)
+        let header = panel.header
+        panel.frame.size = NSSize(width: 150, height: 200)
+        panel.layoutSubtreeIfNeeded()
+        panel.update(isFocused: true, isZoomed: false, isAlone: false)
+        let title = try #require(header.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == name })
+        #expect(title.frame.width >= 36 && title.toolTip == name)
+        #expect(header.subviews.contains { !$0.isHidden && ($0 as? NSTextField)?.stringValue == "文件" })
+        #expect(header.subviews.contains { !$0.isHidden && $0.toolTip == "连接中断" })
+        #expect(!header.menuButton.isHidden && header.menuButton.accessibilityLabel() == "面板菜单")
+        let label = try #require(header.accessibilityLabel())
+        for part in ["当前面板", name, "输入区域，文件", "连接中断", "重新连接"] { #expect(label.contains(part)) }
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            panel.appearance = NSAppearance(named: appearance)
+            panel.updateLayer()
+            #expect(panel.layer?.borderWidth == (NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 3 : 2))
+            for strong in [false, true] {
+                panel.updateBorder(increasedContrast: strong)
+                #expect(panel.layer?.borderWidth == (strong ? 3 : 2))
+            }
+            let bitmap = try #require(header.bitmapImageRepForCachingDisplay(in: header.bounds))
+            header.cacheDisplay(in: header.bounds, to: bitmap)
+            #expect(bitmap.pixelsWide >= 150)
+        }
+        panel.update(isFocused: false, isZoomed: false, isAlone: false)
+        panel.updateLayer()
+        #expect(panel.layer?.borderWidth == 1)
+        #expect(header.accessibilityLabel()?.contains("当前面板") == false)
+        #expect(!TabBar.shouldAnimate(requested: true, visible: true, reduceMotion: true))
+        #expect(!TabBar.shouldAnimate(requested: true, visible: false, reduceMotion: false))
+        #expect(TabBar.shouldAnimate(requested: true, visible: true, reduceMotion: false))
+    }
+
     @Test func controlsCollapseInOrderAndCloseStaysVisible() {
         let content = HeaderStub(name: "一个名字相当长的项目 workspace-prototype", kind: .accounts), panel = PanelView(panelID: UUID(), content: content), header = panel.header
+        func checkContext(_ width: CGFloat) {
+            guard width >= 150 else { return }
+            let label = header.subviews.contains { !$0.isHidden && ($0 as? NSTextField)?.stringValue == "文件" }
+            #expect(label || !header.segments.isHidden || !header.viewsButton.isHidden, "宽 \(width) 缺少当前区域")
+            #expect(header.subviews.contains { !$0.isHidden && $0.toolTip == "连接中断" }, "宽 \(width) 缺少告警")
+        }
         for width in stride(from: CGFloat(120), through: 1000, by: 10) {
             header.setFrameSize(NSSize(width: width, height: PanelHeader.height))
+            checkContext(width)
             let shown = header.subviews.filter { !$0.isHidden && $0.frame.width > 0 }.sorted { $0.frame.minX < $1.frame.minX }
             #expect(shown.last === header.closeButton && header.closeButton.frame.maxX <= width)
             #expect(shown[0].frame.minX >= 0)
@@ -487,10 +530,24 @@ import WorkspaceCore
             #expect(header.segments.isHidden == (width < 400))
             #expect(!(header.viewsButton.isHidden == false && width >= 400))
         }
+        header.update(isFocused: true, isZoomed: true, hiddenCount: 12)
+        for width in stride(from: CGFloat(120), through: 640, by: 10) {
+            header.setFrameSize(NSSize(width: width, height: PanelHeader.height))
+            checkContext(width)
+            let shown = header.subviews.filter { !$0.isHidden && $0.frame.width > 0 }.sorted { $0.frame.minX < $1.frame.minX }
+            for (left, right) in zip(shown, shown.dropFirst()) {
+                #expect(left.frame.maxX <= right.frame.minX + 0.5, "放大时宽 \(width) 重叠")
+            }
+            #expect(header.zoomButton.toolTip?.contains("隐藏 12") == true)
+            #expect(header.zoomButton.imagePosition == (width >= 300 ? NSControl.ImagePosition.imageLeading : .imageOnly))
+        }
+        header.update(isFocused: true, isZoomed: false)
+        #expect(header.zoomButton.title.isEmpty)
         header.setFrameSize(NSSize(width: 900, height: PanelHeader.height))
         #expect(!header.branchButton.isHidden && !header.segments.isHidden && !header.actionButton.isHidden)
         content.pinned = true
         panel.refresh()
         #expect(header.segments.isHidden && header.viewsButton.isHidden)
+        checkContext(900)
     }
 }

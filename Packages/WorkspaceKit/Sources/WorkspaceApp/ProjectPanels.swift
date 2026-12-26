@@ -6,36 +6,13 @@ import SwiftUI
 import WorkbenchKit
 import WorkspaceCore
 
-/// 只显示一个子视图。其余子视图隐藏并保持原尺寸，隐藏期间不重绘，终端也不会收到尺寸变化。
-private final class SwitchingView: NSView {
-    private(set) var current: NSView?
-
-    override var isFlipped: Bool { true }
-
-    func show(_ view: NSView) {
-        guard view !== current else { return }
-        if view.superview !== self { addSubview(view) }
-        view.isHidden = false
-        current?.isHidden = true
-        current = view
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        if bounds.width > 0, bounds.height > 0 { current?.frame = bounds }
-    }
-}
-
 /// 项目窗口：同一个项目的终端、文件与 Git 视图。各视图首次显示时才创建，之后切换不重建。
 @MainActor
 final class ProjectPanel: PanelContent {
     let model: ProjectWindowModel
     var onChange: (() -> Void)?
     private(set) var terminal: TerminalPanel?
-    private let container = SwitchingView()
-    private var files: NSView?
-    private var git: NSView?
+    let container: ProjectRegions
     private let savedDirectory: String?
     private var popover: NSPopover?
     private(set) var updates = 0
@@ -47,7 +24,9 @@ final class ProjectPanel: PanelContent {
         self.terminal = terminal
         let relay = Relay()
         model = ProjectWindowModel(session: session, pane: pane, library: library, host: relay.host)
+        container = ProjectRegions(model: model)
         relay.target = host(self)
+        container.onSizeClassChanged = { [weak self] in self?.refreshRegions() }
         terminal?.onChange = { [weak self] in self?.onChange?() }
     }
 
@@ -61,25 +40,26 @@ final class ProjectPanel: PanelContent {
     }
 
     var view: NSView { container }
-    var focusView: NSView { model.view == .terminal ? terminal?.focusView ?? container : container.current ?? container }
+    var focusView: NSView { container.regions[model.view] ?? container }
     var title: String { model.session.name }
     var symbol: String { "folder" }
     var hasEnded: Bool { terminal?.hasEnded ?? false }
     var splitKind: PanelDescriptor.Kind { .terminal(directory: model.session.path) }
 
     var restorableKind: PanelDescriptor.Kind {
-        .project(ProjectPane(path: model.session.path, view: model.view, isPinned: model.isPinned, section: model.section,
-                             file: model.file, directory: terminal?.currentDirectory ?? savedDirectory))
+        .project(model.pane(directory: terminal?.currentDirectory ?? savedDirectory))
     }
 
     var closeWarning: String? {
-        terminal?.closeWarning.map { "\(title)：\($0)\(model.view == .terminal ? "" : "（终端视图当前未显示）")" }
+        terminal?.closeWarning.map { "\(title)：\($0)\(container.visible.contains(.terminal) ? "" : "（终端视图当前未显示）")" }
     }
 
     var views: PanelViews? {
         PanelViews(available: model.availableViews, current: model.view, isPinned: model.isPinned, branch: model.branch,
                    select: { [model] in model.select($0) }, togglePin: { [model] in model.togglePin() },
-                   showBranches: { [weak self] in self?.showBranches(from: $0) })
+                   showBranches: { [weak self] in self?.showBranches(from: $0) },
+                   visible: container.visible, arrangement: model.effectiveArrangement, layouts: model.availableLayouts,
+                   arrange: { [model] in model.arrange($0) })
     }
 
     var status: PanelStatus? {
@@ -88,17 +68,23 @@ final class ProjectPanel: PanelContent {
         if let notice = session.notice, notice.level != .success {
             return PanelStatus(notice.title, level: notice.level == .problem ? .problem : .attention, action: ("查看", { [weak self] in self?.showNotice() }))
         }
+        if model.gitUnavailable { return PanelStatus(session.problem ?? "Git 仓库不可用，暂时隐藏 Git 区", level: .attention,
+                                                    action: ("重新检查", { session.refresh() })) }
         if let operation = model.pendingOperation {
-let handle: (title: String, perform: @MainActor () -> Void) = ("处理", { [model] in model.show(.changes) })
+            let handle: (title: String, perform: @MainActor () -> Void) = ("处理", { [model] in model.show(.changes) })
             return PanelStatus(operation, level: .attention, action: model.view == .git ? nil : handle)
         }
-        return model.view == .terminal ? terminal?.status : nil
+        if let status = terminal?.status {
+            return PanelStatus("终端" + status.text, level: status.level, action: status.action)
+        }
+        return nil
     }
 
     func activate() { update() }
 
     /// 使显示内容与模型一致，并继续关注其变化。
     func update() {
+        model.reconcileRepository()
         updates += 1
         let current = updates
         withObservationTracking { observeHeader() } onChange: { [weak self] in
@@ -107,25 +93,46 @@ let handle: (title: String, perform: @MainActor () -> Void) = ("处理", { [mode
                 if let self, self.updates == current { self.update() }
             }
         }
-        let previous = container.current
-        container.show(currentView())
-        // 隐藏的视图不能继续接收键盘输入。
-        if let previous, previous !== container.current, let window = container.window,
-           (window.firstResponder as? NSView)?.isDescendant(of: previous) == true, !window.makeFirstResponder(focusView) { window.makeFirstResponder(nil) }
+        refreshRegions()
+    }
+
+    private func refreshRegions() {
+        let window = container.window
+        let responder = window?.firstResponder as? NSView
+        let ownsFocus = responder?.isDescendant(of: container) == true || (window != nil && responder === container.superview)
+        let changing = container.focused != model.view
+        container.show(make: makeView)
+        if changing, ownsFocus, !container.isHiddenOrHasHiddenAncestor, let window,
+           (window.firstResponder as? NSView).flatMap(container.region) != model.view {
+            if !window.makeFirstResponder(focusView) { window.makeFirstResponder(container.superview) }
+        }
         onChange?()
+    }
+
+    func focusEntered(_ view: NSView, byClick: Bool) {
+        guard !container.updating, let id = container.region(of: view), id != model.view else { return }
+        model.select(id)
+        // 点到不接收键盘的按钮时，不能让上一个区域（尤其是终端）继续收键。
+        if byClick, let window = container.window, (window.firstResponder as? NSView).flatMap(container.region) != id {
+            window.makeFirstResponder(focusView)
+        }
     }
 
     /// 读取标题栏用到的全部状态，以便在其变化时更新。
     private func observeHeader() {
         _ = views
+        _ = model.session.isLoaded
+        _ = model.content
+        _ = model.terminalCollapsed
         _ = model.section
         _ = model.pendingOperation
+        _ = model.session.problem
         _ = model.session.activity
         _ = model.session.notice?.title
     }
 
-    private func currentView() -> NSView {
-        switch model.view {
+    private func makeView(_ id: ProjectView) -> NSView {
+        switch id {
         case .terminal:
             if terminal == nil {
                 let directory = savedDirectory.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
@@ -137,11 +144,9 @@ let handle: (title: String, perform: @MainActor () -> Void) = ("处理", { [mode
             return terminal!.view
         case .files:
             model.loadSavedFile()
-            if files == nil { files = NSHostingView(rootView: ProjectFilesView(model: model)) }
-            return files!
+            return ProjectRegionRoot(NSHostingView(rootView: ProjectFilesView(model: model)))
         case .git:
-            if git == nil { git = NSHostingView(rootView: ProjectGitView(model: model)) }
-            return git!
+            return ProjectRegionRoot(NSHostingView(rootView: ProjectGitView(model: model)))
         }
     }
 
@@ -157,6 +162,7 @@ let handle: (title: String, perform: @MainActor () -> Void) = ("处理", { [mode
         popover?.close()
         let created = NSPopover()
         created.behavior = .transient
+        created.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         created.contentViewController = NSHostingController(rootView: content)
         popover = created
         created.show(relativeTo: rect, of: anchor, preferredEdge: .maxY)
@@ -205,14 +211,14 @@ let handle: (title: String, perform: @MainActor () -> Void) = ("处理", { [mode
 @MainActor
 final class ProjectCoordinator {
     let library: ProjectLibrary
-    private let workbench: () -> WorkbenchController
+    let workbench: () -> WorkbenchController
 
     init(library: ProjectLibrary, workbench: @escaping () -> WorkbenchController) {
         self.library = library
         self.workbench = workbench
     }
 
-    private var panels: [(id: UUID, panel: ProjectPanel)] {
+    var panels: [(id: UUID, panel: ProjectPanel)] {
         workbench().layout.panels.compactMap { panel in (workbench().content(panel.id) as? ProjectPanel).map { (panel.id, $0) } }
     }
 
@@ -220,7 +226,7 @@ final class ProjectCoordinator {
     var current: ProjectWindowModel? { (workbench().focusedPanel.flatMap(workbench().content) as? ProjectPanel)?.model }
     /// 当前窗口正在显示的 Markdown 文件。
     var markdown: FileViewerModel? {
-        guard let current, current.view == .files, let viewer = current.viewer, viewer.isMarkdown else { return nil }
+        guard let current, current.view == .files, !current.isPreviewing, let viewer = current.viewer, viewer.isMarkdown else { return nil }
         return viewer
     }
 
@@ -237,7 +243,13 @@ final class ProjectCoordinator {
         ProjectPanel(session: session, pane: pane, library: library, terminal: terminal) { panel in
             ProjectWindowHost(
                 present: { [weak self, weak panel] in if let window = panel?.view.window { self?.present($0, in: window) } },
-                open: { [weak self] in _ = self?.workbench().open(.project($0)) },
+                open: { [weak self] pane in
+                    guard let desk = self?.workbench() else { return }
+                    var target = pane
+                    if pane.view == .files { target.file = nil }
+                    let id = desk.open(.project(target))
+                    if pane.view == .files, let path = pane.file { (desk.content(id) as? ProjectPanel)?.model.showFile(path) }
+                },
                 openTerminal: { [weak self] in _ = self?.workbench().open(.terminal(directory: $0)) },
                 openExternally: { NSWorkspace.shared.open(URL(fileURLWithPath: $0)) },
                 confirmLink: { [weak panel] in panel?.confirm($0, for: $1) },
@@ -268,7 +280,11 @@ final class ProjectCoordinator {
         defer { free(real) }
         let path = String(cString: real)
         let open = panels
-        if let shown = open.first(where: { $0.panel.model.view == .files && $0.panel.model.file == path }) { return workbench().reveal(shown.id) }
+        if let shown = open.first(where: { $0.panel.container.visible.contains(.files) && $0.panel.model.file == path }) {
+            workbench().reveal(shown.id)
+            shown.panel.model.showFile(path)
+            return
+        }
         // 优先使用当前窗口，其次是范围最小的已打开项目。固定为其他视图的窗口不能显示文件。
         let candidates = open.filter { path.hasPrefix($0.panel.model.session.path + "/") && (!$0.panel.model.isPinned || $0.panel.model.view == .files) }
         if let target = candidates.first(where: { $0.id == workbench().focusedPanel })
@@ -279,7 +295,8 @@ final class ProjectCoordinator {
         }
         let known = (open.map(\.panel.model.session.path) + library.records.map(\.path)).sorted { $0.count > $1.count }
         let project = known.first { path.hasPrefix($0 + "/") } ?? (path as NSString).deletingLastPathComponent
-        workbench().reveal(workbench().open(.project(ProjectPane(path: project, view: .files, file: path))))
+        let id = workbench().open(.project(ProjectPane(path: project, view: .files)))
+        (workbench().content(id) as? ProjectPanel)?.model.showFile(path)
     }
 
     /// 选择文件夹并打开。
@@ -298,14 +315,14 @@ final class ProjectCoordinator {
         return [("作为项目打开", convert)]
     }
 
-    func convertToProject(_ id: UUID) {
+    func convertToProject(_ id: UUID, root: String? = nil) {
         guard let terminal = workbench().content(id) as? TerminalPanel, let directory = terminal.currentDirectory,
-              let session = library.open(Self.repositoryRoot(directory) ?? directory) else { NSSound.beep(); return }
+              let session = library.open(root ?? Self.repositoryRoot(directory) ?? directory) else { NSSound.beep(); return }
         workbench().replaceContent(id, with: makePanel(session, ProjectPane(path: session.path, directory: directory), terminal: terminal))
     }
 
     /// 向上查找包含 `.git` 的目录。
-    private static func repositoryRoot(_ directory: String) -> String? {
+    static func repositoryRoot(_ directory: String) -> String? {
         var url = URL(fileURLWithPath: directory, isDirectory: true).standardizedFileURL
         while url.path != "/" {
             if FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) { return url.path }
@@ -343,6 +360,11 @@ final class ProjectCommands: NSObject, NSMenuItemValidation {
     private var model: ProjectWindowModel? { coordinator.current }
 
     @objc func openFolder(_ sender: Any?) { coordinator.chooseFolder() }
+    @objc func goBack(_ sender: Any?) { model?.goBack() }
+    @objc func goForward(_ sender: Any?) { model?.goForward() }
+    @objc func previousRegion(_ sender: Any?) {
+        if let model, let target = model.previousRegion { model.select(target) }
+    }
     @objc func showTerminal(_ sender: Any?) { model?.select(.terminal) }
     @objc func showFiles(_ sender: Any?) { model?.select(.files) }
     @objc func showGit(_ sender: Any?) { model?.select(.git) }
@@ -369,6 +391,9 @@ final class ProjectCommands: NSObject, NSMenuItemValidation {
             return model.availableViews.contains(view) && (!model.isPinned || model.view == view)
         }
         switch item.action {
+        case #selector(goBack): return model.canGoBack
+        case #selector(goForward): return model.canGoForward
+        case #selector(previousRegion): return model.previousRegion != nil
         case #selector(showTerminal): return view(.terminal)
         case #selector(showFiles): return view(.files)
         case #selector(showGit): return view(.git)

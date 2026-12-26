@@ -18,7 +18,7 @@ final class TabStripBackdrop: NSView {
     override func updateLayer() { layer?.backgroundColor = Self.color.cgColor }
 }
 
-/// 标题栏中的标签栏。当前标签与下方内容相连，末尾依次是新建标签页和新增窗口。空白处可拖动 macOS 窗口。
+/// 标题栏中的标签栏。当前标签与下方内容相连，末尾依次是新建标签页和新面板。空白处可拖动 macOS 窗口。
 final class TabBar: NSView {
     struct Item: Equatable {
         var id: UUID
@@ -27,6 +27,7 @@ final class TabBar: NSView {
         var isActive: Bool
         /// 后台有程序结束或连接断开。
         var isMarked: Bool
+        var isNamed = false
     }
 
     /// 与紧凑标题栏同高，当前标签才能贴住下边缘。
@@ -45,7 +46,9 @@ final class TabBar: NSView {
     private var views: [UUID: TabItemView] = [:]
     private let strip = TabStrip(), shape = ActiveTabShape(), divider = NSView()
     let addButton = HoverButton(label: "新建标签页", toolTip: "新建标签页（⌘T）")
-    let panelButton = HoverButton(label: "新增窗口", toolTip: "在当前标签页新增窗口（⌥⌘N）")
+    let panelButton = HoverButton(label: "新面板", toolTip: "新建面板（⌥⌘N）")
+    let allButton = HoverButton(label: "全部标签", toolTip: "搜索全部标签和后台提醒")
+    private var lastWidth: CGFloat = 0
     private var offset: CGFloat = 0
     private var hovered: (tab: UUID, since: ContinuousClock.Instant)?
     /// 正在拖动的标签及其左边缘。
@@ -66,12 +69,16 @@ final class TabBar: NSView {
         addButton.symbolConfiguration = .init(pointSize: 13, weight: .medium)
         addButton.target = self
         addButton.action = #selector(addTab)
+        allButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+        allButton.font = .systemFont(ofSize: 12)
+        allButton.target = self
+        allButton.action = #selector(showAll)
         panelButton.image = Self.panelImage
         panelButton.font = .systemFont(ofSize: 12)
         panelButton.target = self
         panelButton.action = #selector(addPanel)
         divider.wantsLayer = true
-        [strip, addButton, divider, panelButton].forEach(addSubview)
+        [strip, allButton, addButton, divider, panelButton].forEach(addSubview)
         registerForDraggedTypes([.workspacePanel])
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
         setAccessibilityElement(true)
@@ -108,8 +115,18 @@ final class TabBar: NSView {
 
     override var isFlipped: Bool { true }
 
+    func showPlacement(_ destination: String) {
+        let label = "新建面板（\(destination)）"
+        panelButton.toolTip = label + "　⌥⌘N"
+        panelButton.setAccessibilityLabel(label)
+    }
+
     func show(_ items: [Item], canAddPanel: Bool) {
         panelButton.isEnabled = canAddPanel
+        if !canAddPanel {
+            panelButton.toolTip = "请直接在空标签页中选择内容"
+            panelButton.setAccessibilityLabel("新建面板")
+        }
         guard items != self.items else { return }
         let activeChanged = items.first(where: \.isActive)?.id != self.items.first(where: \.isActive)?.id || items.count != self.items.count
         let isClosing = items.count < self.items.count, isReordering = items.map(\.id) != self.items.map(\.id) && items.count == self.items.count
@@ -130,7 +147,6 @@ final class TabBar: NSView {
         let order = items.compactMap { views[$0.id] }.filter { $0 !== active } + [shape, active].compactMap { $0 }
         if strip.subviews != order { strip.subviews = order }
         shape.isHidden = active == nil
-        setAccessibilityChildren(items.compactMap { views[$0.id] } + [addButton, panelButton])
         arrange(revealsActive: activeChanged, animates: isClosing || isReordering)
         updateSeparators()
     }
@@ -150,31 +166,60 @@ final class TabBar: NSView {
 
     override func layout() {
         super.layout()
-        arrange(revealsActive: false)
+        arrange(revealsActive: lastWidth != bounds.width)
+        lastWidth = bounds.width
     }
 
     // MARK: 排列
 
     private var showsPanelTitle: Bool { bounds.width >= 420 }
-    private var panelWidth: CGFloat { showsPanelTitle ? 68 : 32 }
-    /// 标签之外的固定宽度：两个按钮、分隔线和拖动区。
-    private var room: CGFloat { max(0, bounds.width - 30 - 9 - panelWidth - (bounds.width >= 300 ? Self.grip : 0)) }
+    private var panelWidth: CGFloat { showsPanelTitle ? 76 : 32 }
+    private var available: CGFloat { max(0, bounds.width - 39 - panelWidth - (bounds.width >= 300 ? Self.grip : 0)) }
+    private var allWidth: CGFloat {
+        guard items.count > 1, available < CGFloat(items.count) * 96 + 16 else { return 0 }
+        return bounds.width >= 420 ? 85 : 30
+    }
+    private var room: CGFloat { max(0, available - allWidth) }
 
+    // 开始收窄时先让出后台标签的空间。布局、滚动和拖动使用同一组边界。
     private var itemWidth: CGFloat {
-        let room = room - ActiveTabShape.flare * 2
-        let natural = max(Self.narrowest, min(Self.widest, (room + Self.spacing) / CGFloat(max(1, items.count)) - Self.spacing)).rounded(.down)
+        let span = room - ActiveTabShape.flare * 2 - Self.spacing * CGFloat(max(0, items.count - 1))
+        let count = CGFloat(max(1, items.count))
+        let regular = span / count
+        let width = regular < 144 && count > 1 ? (span - 144) / (count - 1) : regular
+        let natural = max(Self.narrowest, min(Self.widest, width.rounded(.down)))
         return heldWidth.map { min($0, natural) } ?? natural
     }
 
-    private func arrange(revealsActive: Bool, animates: Bool = false) {
-        let flare = ActiveTabShape.flare, width = itemWidth, step = width + Self.spacing, room = room
-        let total = step * CGFloat(items.count) - Self.spacing + flare * 2
-        if revealsActive, let active = items.firstIndex(where: \.isActive) {
-            let start = CGFloat(active) * step
-            offset = min(start, max(offset, start + width + flare * 2 - room))
+    private var positions: [CGRect] {
+        let width = itemWidth, flare = ActiveTabShape.flare
+        var x = flare
+        return items.map { item in
+            let w = item.isActive ? max(width, min(144, room - 2 * flare)) : width
+            defer { x += w + Self.spacing }
+            return CGRect(x: x, y: Self.top, width: w, height: bounds.height - Self.top)
         }
+    }
+
+    static func shouldAnimate(requested: Bool, visible: Bool, reduceMotion: Bool) -> Bool {
+        requested && visible && !reduceMotion
+    }
+
+    private func arrange(revealsActive: Bool, animates: Bool = false) {
+        let flare = ActiveTabShape.flare, frames = positions, room = room
+        let total = (frames.last?.maxX ?? 0) + flare
+        if revealsActive, let active = items.firstIndex(where: \.isActive) {
+            let frame = frames[active]
+            offset = min(frame.minX - flare, max(offset, frame.maxX + flare - room))
+        }
+        allButton.isHidden = allWidth == 0
+        allButton.title = showsPanelTitle ? "全部标签 " : ""
+        allButton.imagePosition = showsPanelTitle ? .imageTrailing : .imageOnly
+        let buttons = allButton.isHidden ? [addButton, panelButton] : [allButton, addButton, panelButton]
+        setAccessibilityChildren(items.compactMap { views[$0.id] } + buttons)
         offset = max(0, min(offset, total - room))
-        let animates = animates && window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let animates = Self.shouldAnimate(requested: animates, visible: window?.isVisible == true,
+                                           reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         let end = min(total, room)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = animates ? 0.16 : 0
@@ -182,19 +227,21 @@ final class TabBar: NSView {
             place(strip, NSRect(x: 0, y: 0, width: end, height: bounds.height), animates: animates)
             for (index, item) in items.enumerated() {
                 guard let view = views[item.id] else { continue }
-                var frame = NSRect(x: flare + CGFloat(index) * step - offset, y: Self.top, width: width, height: bounds.height - Self.top)
+                var frame = frames[index].offsetBy(dx: -offset, dy: 0)
                 let isDragged = dragged?.id == item.id
-                if isDragged, let x = dragged?.x { frame.origin.x = max(flare - offset, min(x, total - flare - width - offset)) }
+                if isDragged, let x = dragged?.x { frame.origin.x = max(flare - offset, min(x, total - flare - frame.width - offset)) }
                 // 新标签直接出现在自己的位置，拖动中的标签紧跟指针。
                 let moves = animates && !isDragged && targets[ObjectIdentifier(view)] != nil
                 place(view, frame, animates: moves)
                 if item.isActive { place(shape, frame.insetBy(dx: -flare, dy: 0), animates: moves) }
             }
-            place(addButton, NSRect(x: end, y: Self.middle - 13, width: 28, height: 26), animates: animates)
-            place(divider, NSRect(x: end + 33, y: Self.middle - 8, width: 1, height: 16), animates: animates)
-            panelButton.title = showsPanelTitle ? " 窗口" : ""
+            place(allButton, NSRect(x: end, y: Self.middle - 13, width: allWidth, height: 26), animates: animates)
+            let controls = end + allWidth
+            place(addButton, NSRect(x: controls, y: Self.middle - 13, width: 28, height: 26), animates: animates)
+            place(divider, NSRect(x: controls + 33, y: Self.middle - 8, width: 1, height: 16), animates: animates)
+            panelButton.title = showsPanelTitle ? " 新面板" : ""
             panelButton.imagePosition = showsPanelTitle ? .imageLeading : .imageOnly
-            place(panelButton, NSRect(x: end + 39, y: Self.middle - 13, width: panelWidth, height: 26), animates: animates)
+            place(panelButton, NSRect(x: controls + 39, y: Self.middle - 13, width: panelWidth, height: 26), animates: animates)
         }
     }
 
@@ -230,6 +277,9 @@ final class TabBar: NSView {
         arrange(revealsActive: false)
     }
 
+    @objc private func showAll() {
+        workbench.showAllTabs(in: windowID)
+    }
     @objc private func addTab() { workbench.newTab(in: windowID) }
     @objc private func addPanel() { workbench.newPanel(in: windowID) }
 
@@ -251,11 +301,10 @@ final class TabBar: NSView {
     /// 指针越过相邻标签的中线时交换顺序。
     func reorder(_ id: UUID, x: CGFloat) {
         guard let from = items.firstIndex(where: { $0.id == id }) else { return }
-        let step = itemWidth + Self.spacing, position = x + offset - ActiveTabShape.flare
-        let to = max(0, min(items.count - 1, Int((position / step).rounded(.down))))
+        let frames = positions, position = x + offset
+        let to = frames.firstIndex { $0.maxX >= position } ?? items.count - 1
         guard to != from else { return }
-        let middle = CGFloat(to) * step + itemWidth / 2
-        if to > from ? position > middle : position < middle { workbench.moveTab(id, to: to) }
+        if to > from ? position > frames[to].midX : position < frames[to].midX { workbench.moveTab(id, to: to) }
     }
 
     func beginRenaming(_ id: UUID) { views[id]?.beginRenaming() }
@@ -274,6 +323,7 @@ final class TabBar: NSView {
     override func draggingEnded(_ sender: any NSDraggingInfo) { hovered = nil; highlight() }
 
     func hover(at point: CGPoint, now: ContinuousClock.Instant) {
+        guard strip.frame.contains(point) else { hovered = nil; return highlight() }
         let tab = items.first { item in views[item.id].map { $0.convert($0.bounds, to: self).contains(point) } ?? false }
         guard let tab, !tab.isActive else { hovered = nil; return highlight() }
         if hovered?.tab != tab.id { hovered = (tab.id, now); return highlight() }
@@ -371,7 +421,7 @@ private final class TabItemView: NSView, NSTextFieldDelegate {
         self.id = id
         super.init(frame: .zero)
         label.font = .systemFont(ofSize: 12)
-        label.lineBreakMode = .byTruncatingTail
+        label.lineBreakMode = .byTruncatingMiddle
         icon.symbolConfiguration = .init(pointSize: 12, weight: .regular)
         closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
         closeButton.symbolConfiguration = .init(pointSize: 9, weight: .medium)
@@ -417,9 +467,12 @@ private final class TabItemView: NSView, NSTextFieldDelegate {
         closeButton.frame = NSRect(x: bounds.width - 25, y: middle - 9, width: 18, height: 18)
         icon.frame = NSRect(x: 9, y: middle - 8, width: 16, height: 16)
         let end = closeButton.isHidden ? bounds.width - 6 : bounds.width - 28
-        label.frame = NSRect(x: 30, y: middle - 8, width: max(0, end - 30), height: 16)
-        // 放不下两个字时只留图标，名称见提示。
-        label.isHidden = end - 30 < 26
+        // 紧凑标签优先保留手动名称，后台提醒仍有独立图标。
+        icon.isHidden = item?.isNamed == true && item?.isMarked == false && end - 30 < 42
+        let start: CGFloat = icon.isHidden ? 6 : 30
+        label.frame = NSRect(x: start, y: middle - 8, width: max(0, end - start), height: 16)
+        label.isHidden = end - start < 26
+        label.alignment = icon.isHidden ? .center : .left
         if label.isHidden, closeButton.isHidden { icon.frame.origin.x = ((bounds.width - 16) / 2).rounded() }
         editor?.frame = NSRect(x: 5, y: middle - 10, width: max(0, bounds.width - 10), height: 20)
     }

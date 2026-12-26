@@ -9,13 +9,13 @@ import WorkspaceCore
 
 /// 打开列表、搜索与菜单。窗口只在内存中创建，从不显示，也不连接服务器。
 @Suite(.serialized) @MainActor struct OpenList {
-    @MainActor private final class App {
+    @MainActor final class App {
         let servers: SSHLibrary
         private(set) var workbench: WorkbenchController!
         private(set) var projects: ProjectCoordinator!
         private(set) var launcher: Launcher!
 
-        init(_ box: Fixture) {
+        init(_ box: Fixture, offlineServer: SSHProfile? = nil) {
             let paths = AppPaths(root: box.root.appendingPathComponent("support"))
             servers = SSHLibrary(store: SSHProfileStore(paths: paths), passwords: PasswordStore(service: "app.workspace.tests.\(UUID().uuidString)"),
                                  command: SSHCommand(extraArguments: ["-F", "none"]))
@@ -26,6 +26,8 @@ import WorkspaceCore
                 case let .terminal(directory): TerminalPanel(directory: directory)
                 case .project: projects.makeContent($0)!
                 case .blank: BlankPanel(id: $0.id, launcher: launcher) { [unowned self] in workbench }
+                case let .ssh(id) where offlineServer?.id == id:
+                    SSHPanel(profile: offlineServer!, environment: SSHEnvironment(helper: box.root, savedPassword: { _, _ in nil }))
                 default: Placeholder($0.kind)
                 }
             })
@@ -73,7 +75,19 @@ import WorkspaceCore
             #expect(app.titles("别处") == ["别处", "别处"])
             // 移除最近项目。
             let item = try #require(app.launcher.items(matching: "示例").first)
-            try #require(app.launcher.commands(for: item).first { $0.title == "从列表移除" }).perform()
+            var proceed: (@MainActor () -> Void)?
+            app.launcher.presentConfirmation = { alert, _, confirm in
+                #expect(alert.buttons.map(\.title) == ["取消", "移除"])
+                #expect(alert.buttons[1].hasDestructiveAction && alert.buttons[1].keyEquivalent.isEmpty)
+                #expect(alert.informativeText.contains(box.project.path) && alert.informativeText.contains("最近文件"))
+                proceed = confirm
+            }
+            let remove = try #require(app.launcher.commands(for: item).first { $0.title == "从列表移除" })
+            #expect(remove.isDestructive)
+            remove.perform()
+            #expect(!app.titles("示例").isEmpty)
+            let confirm = try #require(proceed)
+            confirm()
             #expect(app.titles("示例").isEmpty)
             await app.workbench.shutdown()
         }
@@ -190,6 +204,30 @@ import WorkspaceCore
         }
     }
 
+    @Test func searchEditorClearsWhenClosing() async throws {
+        try await withFixture { box in
+            let app = App(box), palette = SearchPalette(launcher: app.launcher)
+            let panel = palette.make()
+            let field = try #require(panel.initialFirstResponder as? NSTextField)
+            try #require(panel.makeFirstResponder(field))
+            let editor = try #require(field.currentEditor() as? NSTextView)
+            editor.insertText("中文", replacementRange: NSRange(location: NSNotFound, length: 0))
+            #expect(palette.model?.query == "中文")
+            editor.setMarkedText("组字", selectedRange: NSRange(location: 0, length: 2),
+                                 replacementRange: NSRange(location: NSNotFound, length: 0))
+            #expect(editor.hasMarkedText())
+            palette.close()
+            #expect(editor.string.isEmpty && editor.window == nil && editor.delegate == nil)
+            let tabs = palette.make(tabsOnly: true)
+            let second = try #require(tabs.initialFirstResponder as? NSTextField)
+            try #require(tabs.makeFirstResponder(second))
+            #expect(second.currentEditor() === editor && editor.string.isEmpty && !editor.hasMarkedText())
+            #expect(editor.undoManager?.canUndo != true && palette.model?.query == "")
+            palette.close()
+            await app.workbench.shutdown()
+        }
+    }
+
     @Test func keyboardSelectsAndOpens() async throws {
         try await withFixture { box in
             let app = App(box), palette = SearchPalette(launcher: app.launcher)
@@ -219,6 +257,7 @@ import WorkspaceCore
             let window = try #require(app.workbench.window(app.workbench.layout.windows[0].id))
             let host = try #require(window.firstResponder as? OpenListHost)
             #expect(host.accessibilityLabel() == "打开")
+            #expect(host.accessibilityHelp()?.contains("方向键") == true && host.accessibilityRole() == .group)
             host.doCommand(by: #selector(NSResponder.insertNewline(_:)))
             #expect(app.kinds.count == 2, "未选中时回车不动作")
             host.doCommand(by: #selector(NSResponder.moveDown(_:)))
@@ -240,8 +279,8 @@ import WorkspaceCore
                 #expect(keys[key] == nil, "\(key)：\(keys[key] ?? "") 与 \(item.title)")
                 keys[key] = item.title
             }
-            let expected = ["⌘T": "新建标签页", "⌥⌘N": "新建窗口", "⇧⌘W": "关闭标签页", "⌘N": "新建终端", "⇧⌘N": "新建 macOS 窗口", "⌘P": "搜索并打开", "⌘1": "第 1 个标签页", "⌘9": "最后一个标签页",
-                            "⌥⌘1": "终端", "⌥⌘2": "文件", "⌥⌘3": "Git", "⌘D": "向右分屏", "⇧⌘D": "向下分屏", "⌘W": "关闭窗口", "⇧⌘\r": "放大或还原", "⌥⌘\u{F702}": "焦点左移"]
+            let expected = ["⌥⌘O": "在项目中查找文件", "⌘F": "查找", "⇧⌘F": "在项目中查找正文", "⌘O": "打开文件夹", "⌘T": "新建标签页", "⌥⌘N": "新建面板", "⌥⌘P": "回到上一个面板", "⇧⌘W": "关闭标签页", "⌘N": "新建终端", "⇧⌘N": "新建 macOS 窗口", "⌘P": "搜索并打开", "⌘1": "第 1 个标签页", "⌘9": "最后一个标签页",
+                            "⌘[": "后退到上一位置", "⌘]": "前进到下一位置", "⌥⌘0": "返回上一区域", "⌥⌘1": "终端", "⌥⌘2": "文件", "⌥⌘3": "Git", "⌘D": "向右分屏", "⇧⌘D": "向下分屏", "⌘W": "关闭面板", "⇧⌘\r": "放大或还原", "⌥⌘\u{F702}": "焦点左移"]
             for (key, title) in expected { #expect(keys[key] == title, "\(key)") }
 
             for _ in 0..<3 { app.workbench.newTab(nil) }

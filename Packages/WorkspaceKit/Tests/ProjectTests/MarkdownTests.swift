@@ -25,6 +25,8 @@ private let longText = (1...300).map { "## 第 \($0) 节\n\n用于检查位置�
 
     @Test func modesShareOnePosition() async throws {
         let (view, source) = await container(longText, mode: .reading)
+        #expect(view.reader.textView.accessibilityLabel() == "阅读内容")
+        #expect(view.code.textView.accessibilityLabel() == "Markdown 源码")
         let line = source.headings[200].line
         view.follow(.init(line: line))
         #expect(abs(try #require(view.reader.topLine) - Double(line)) < 1 && view.code.isHidden)

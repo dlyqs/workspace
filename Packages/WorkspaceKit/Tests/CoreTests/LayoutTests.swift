@@ -186,3 +186,43 @@ private func terminal() -> PanelDescriptor { PanelDescriptor(kind: .terminal(dir
         }
     }
 }
+
+@Suite struct ProjectRegionCompatibility {
+    /// ab93c6c 的 ProjectPane 只有以下六个字段，由编译器合成 Codable。
+    private struct OldPane: Codable, Equatable {
+        var path: String
+        var view: ProjectView
+        var isPinned: Bool
+        var section: GitSection
+        var file: String?
+        var directory: String?
+    }
+
+    @Test func oldAndNewV2CanReadEachOther() throws {
+        let old = OldPane(path: "/p", view: .git, isPinned: false, section: .log, file: "/p/x", directory: "/p/bin")
+        let decoder = JSONDecoder(), encoder = JSONEncoder()
+        var pane = try decoder.decode(ProjectPane.self, from: encoder.encode(old))
+        #expect(pane.arrangement == .single && pane.lastContent == nil)
+        for mode in ProjectArrangement.allCases {
+            pane.arrangement = mode
+            pane.previousRegion = .terminal
+            pane.lastContent = .git
+            pane.terminalFraction = 0.42
+            let encoded = try encoder.encode(pane)
+            #expect(try decoder.decode(OldPane.self, from: encoded) == old)
+            #expect(try decoder.decode(ProjectPane.self, from: encoded) == pane)
+        }
+        var fields = try #require(JSONSerialization.jsonObject(with: encoder.encode(pane)) as? [String: Any])
+        fields["arrangementName"] = "future"
+        fields["terminalFraction"] = "invalid"
+        fields["previousRegion"] = "unknown"
+        let future = try decoder.decode(ProjectPane.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(future.terminalFraction == nil && future.previousRegion == nil)
+        #expect(future.arrangement == .single && future.view == .git && future.file == old.file)
+        #expect(ProjectArrangement.terminalFraction(-1) == 0.18)
+        #expect(ProjectArrangement.terminalFraction(2) == 0.75)
+        #expect(ProjectArrangement.terminalFraction(.nan) == 1.0 / 3)
+        pane.isPinned = true
+        #expect(pane.arrangement == .single)
+    }
+}

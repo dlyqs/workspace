@@ -1,6 +1,21 @@
 import AppKit
 import WorkspaceCore
 
+extension NSAlert {
+    /// 破坏性操作必须明确选择，回车和 Esc 均可安全取消。
+    @MainActor public static func confirming(_ title: String, detail: String, action: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "取消")
+        let button = alert.addButton(withTitle: action)
+        button.hasDestructiveAction = true
+        button.keyEquivalent = ""
+        return alert
+    }
+}
+
 /// 工作台的唯一协调者：修改布局、维护面板内容，并让窗口与布局保持一致。
 @MainActor
 public final class WorkbenchController: NSObject, NSMenuItemValidation {
@@ -16,6 +31,57 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     public var panelCommands: ((UUID) -> [(title: String, perform: @MainActor () -> Void)])?
     /// “搜索并打开”，参数为当前 macOS 窗口。
     public var showSearch: ((NSWindow?) -> Void)?
+    public var showTabs: ((NSWindow) -> Void)?
+    public var showFileSearch: ((UUID) -> Void)?
+    public var showTextSearch: ((UUID) -> Void)?
+    public var doubleShiftEnabled: Bool {
+        get { !UserDefaults.standard.bool(forKey: "disableDoubleShift") }
+        set { UserDefaults.standard.set(!newValue, forKey: "disableDoubleShift") }
+    }
+    public var canFindFile: Bool {
+        guard let id = focusedPanel, let source = content(id), let window = focusedWindow.flatMap(window),
+              window.attachedSheet == nil, showFileSearch != nil else { return false }
+        return source.views != nil || source is TerminalPanel
+    }
+
+    /// 与 open 共用 TabLayout 的选位算法。nil 表示需要新标签。
+    public var nextPanelEdge: Edge? {
+        guard let current = currentWindow, let size = windows[current.id]?.tiles.areaSize else { return nil }
+        return current.active.automaticPlacement(in: size, isCompact: false)?.edge
+    }
+
+    public func destination(compact: Bool = false) -> String {
+        guard let current = currentWindow, let size = windows[current.id]?.tiles.areaSize else { return "新 macOS 窗口" }
+        if current.active.root == nil { return "当前空标签页" }
+        if !compact, focusedBlank != nil { return "当前空白面板" }
+        return Self.destination(for: current.active, size: size, compact: compact)
+    }
+
+    static func destination(for tab: TabLayout, size: CGSize, compact: Bool) -> String {
+        guard let place = tab.automaticPlacement(in: size, isCompact: compact) else { return "新标签页" }
+        let edge = place.edge == .right ? "右侧" : "下方"
+        guard place.target != tab.focused, let offset = tab.panels.firstIndex(where: { $0.id == place.target }) else { return edge }
+        return "面板 \(offset + 1) 的" + edge
+    }
+
+    public private(set) var recentPanels: [UUID] = []
+    private func rememberFocus() {
+        guard tabsBeforeDrag == nil, let id = focusedPanel, recentPanels.first != id else { return }
+        recentPanels.removeAll { $0 == id }
+        recentPanels.insert(id, at: 0)
+    }
+    private var previousPanelID: UUID? {
+        guard let current = currentWindow else { return nil }
+        let ids = Set(current.panels.map(\.id))
+        return recentPanels.first { $0 != current.active.focused && ids.contains($0) }
+    }
+
+    @objc public func previousPanel(_ sender: Any?) {
+        guard let id = previousPanelID else { return }
+        layout.focus(id)
+        apply()
+    }
+
     /// 布局每次变化后调用。
     public var onLayoutChange: (() -> Void)?
     private var panels: [UUID: PanelView] = [:]
@@ -23,9 +89,10 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     private var activeWindow: UUID?
     private var saveTask: Task<Void, Never>?
     private var isApplying = false
-    /// 程序已结束的面板，以及因此需要提醒的后台标签页。
+    /// 按面板记录程序结束与未读提醒，避免移动或关闭后原标签仍有标记。
     private var ended: Set<UUID> = []
     private var marks: Set<UUID> = []
+    private var projectNames: [String: String] = [:]
     /// 拖动面板开始时各 macOS 窗口的当前标签页，取消时还原。
     private var tabsBeforeDrag: [UUID: UUID]?
 
@@ -170,7 +237,7 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
             tabsBeforeDrag = Dictionary(uniqueKeysWithValues: layout.windows.map { ($0.id, $0.activeTab) })
         } else if let before = tabsBeforeDrag {
             tabsBeforeDrag = nil
-            guard !succeeded else { return }
+            guard !succeeded else { apply(); return }
             for tab in before.values { layout.activateTab(tab) }
             apply()
         }
@@ -208,7 +275,7 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
 
     func requestCloseTab(_ id: UUID) {
         guard let window = layout.window(ofTab: id), let tab = layout.tab(id) else { return }
-        confirm(tab.panels.map(\.id), in: window.id, title: "关闭此标签页？") { [weak self] in self?.closeTab(id) }
+        confirm(tab.panels.map(\.id), in: window.id, title: "关闭标签页“\(tabItem(tab, isActive: true).title)”中的 \(tab.panels.count) 个面板？") { [weak self] in self?.closeTab(id) }
     }
 
     public func focus(toward edge: Edge) {
@@ -233,19 +300,24 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
         apply()
     }
 
-    func windowBecameKey(_ id: UUID) { activeWindow = id }
+    func windowBecameKey(_ id: UUID) {
+        let changed = activeWindow != id
+        activeWindow = id
+        rememberFocus()
+        if changed { onLayoutChange?() }
+    }
     func frameChanged(_ frame: CGRect, window: UUID) { layout.setFrame(frame, window: window); scheduleSave() }
 
     // MARK: 关闭
 
     public func requestClose(_ panel: UUID) {
         guard let window = layout.window(containing: panel) else { return }
-        confirm([panel], in: window.id, title: "关闭此窗口？") { [weak self] in self?.close(panel) }
+        confirm([panel], in: window.id, title: "关闭面板“\(panels[panel]?.content.title ?? "当前面板")”？") { [weak self] in self?.close(panel) }
     }
 
     func requestCloseWindow(_ id: UUID) {
         guard let window = layout.window(id) else { return }
-        confirm(window.panels.map(\.id), in: id, title: "关闭此 macOS 窗口？") { [weak self] in
+        confirm(window.panels.map(\.id), in: id, title: "关闭此 macOS 窗口中的 \(window.tabs.count) 个标签页？") { [weak self] in
             guard let self, let window = layout.window(id) else { return }
             window.tabs.forEach { self.closeTab($0.id) }
         }
@@ -266,6 +338,8 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     private func discard(_ ids: [UUID]) {
         let closing = ids.compactMap { panels.removeValue(forKey: $0) }
         ended.subtract(ids)
+        marks.subtract(ids)
+        recentPanels.removeAll { ids.contains($0) }
         closing.forEach { $0.content.onChange = nil }
         apply()
         for view in closing {
@@ -277,12 +351,8 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     private func confirm(_ ids: [UUID], in window: UUID, title: String, then action: @escaping () -> Void) {
         let warnings = ids.compactMap { panels[$0]?.content.closeWarning }
         guard !warnings.isEmpty, showsWindows, let window = windows[window]?.window else { return action() }
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = warnings.joined(separator: "\n") + "\n关闭后这些程序将结束。"
-        alert.addButton(withTitle: "关闭")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { action() } }
+        let alert = NSAlert.confirming(title, detail: warnings.joined(separator: "\n") + "\n关闭会结束这些程序或连接。", action: "关闭")
+        alert.beginSheetModal(for: window) { if $0 == .alertSecondButtonReturn { action() } }
     }
 
     public var closeWarnings: [String] { contents.compactMap(\.closeWarning) }
@@ -301,7 +371,10 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
         defer { isApplying = false; scheduleSave() }
         // 后台标签页的面板等到首次显示时才创建。
         for panel in layout.windows.flatMap(\.active.panels) where panels[panel.id] == nil { create(panel) }
-        marks.subtract(layout.windows.map(\.activeTab))
+        projectNames = Self.projectNames(for: layout.panels)
+        if !marks.isEmpty, tabsBeforeDrag == nil {
+            for window in layout.windows { marks.subtract(window.active.panels.map(\.id)) }
+        }
         let ids = Set(layout.windows.map(\.id))
         for window in layout.windows {
             let controller = windows[window.id] ?? WorkbenchWindow(layout: window, workbench: self, empty: makeEmptyTab?())
@@ -315,12 +388,17 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
             controller.close()
         }
         if let activeWindow, !ids.contains(activeWindow) { self.activeWindow = layout.windows.last?.id }
+        rememberFocus()
         onLayoutChange?()
     }
 
     private func create(_ panel: PanelDescriptor) {
         let id = panel.id, content = makeContent(panel), view = PanelView(panelID: id, content: content)
         view.onClose = { [weak self] in self?.requestClose(id) }
+        view.header.onFindFile = { [weak self] in
+            self?.focusChanged(id)
+            self?.findFile(nil)
+        }
         view.header.onZoom = { [weak self] in self?.toggleZoom(panel: id) }
         view.header.onDrag = { [weak self] in self?.dragChanged(isActive: $0, succeeded: $1) }
         view.header.makeMenu = { [weak self] in self?.menu(for: id) ?? NSMenu() }
@@ -335,8 +413,11 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
         view.refresh()
         guard let tab = layout.tab(containing: id), let window = layout.window(ofTab: tab.id) else { return }
         if view.content.hasEnded {
-            if ended.insert(id).inserted, window.activeTab != tab.id { marks.insert(tab.id) }
-        } else { ended.remove(id) }
+            if ended.insert(id).inserted, window.activeTab != tab.id { marks.insert(id) }
+        } else {
+            ended.remove(id)
+            marks.remove(id)
+        }
         windows[window.id]?.renderTitles(window)
     }
 
@@ -345,9 +426,55 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
         window.active.focused.flatMap { layout.panel($0) }.map(title(of:)) ?? tabItem(window.active, isActive: true).title
     }
 
+    /// 只比较布局中的路径，不访问磁盘。取足以区别同名项目的最短后缀。
+    private static func projectNames(for panels: [PanelDescriptor]) -> [String: String] {
+        var groups: [String: Set<String>] = [:]
+        for panel in panels {
+            if case let .project(pane) = panel.kind { groups[(pane.path as NSString).lastPathComponent, default: []].insert(pane.path) }
+        }
+        var names: [String: String] = [:]
+        for (name, paths) in groups {
+            for path in paths {
+                var suffix = name
+                if paths.count > 1 {
+                    for part in path.split(separator: "/").dropLast().reversed() {
+                        suffix = part + "/" + suffix
+                        if !paths.contains(where: { $0 != path && $0.hasSuffix("/" + suffix) }) { break }
+                    }
+                    if paths.contains(where: { $0 != path && $0.hasSuffix("/" + suffix) }) { suffix = path }
+                }
+                names[path] = suffix
+            }
+        }
+        return names
+    }
+
+    public func panelTitle(_ panel: PanelDescriptor) -> String {
+        if case let .project(pane) = panel.kind { return projectNames[pane.path] ?? (pane.path as NSString).lastPathComponent }
+        return title(of: panel)
+    }
+
+    public func tabTitle(_ tab: TabLayout) -> String {
+        if let name = tab.name { return name }
+        guard let first = tab.panels.first else { return "新标签页" }
+        // 不随 shell 的实时程序标题或焦点变化改名。
+        if let terminal = content(first.id) as? TerminalPanel { return terminal.tabTitle }
+        return panelTitle(first)
+    }
+
+    public func issues(in tab: TabLayout) -> [String] {
+        tab.panels.enumerated().compactMap { index, panel in
+            guard let source = content(panel.id) else { return nil }
+            let status = source.status
+            guard source.hasEnded || (status != nil && status?.level != .normal) else { return nil }
+            let issue = status?.text ?? "终端已结束"
+            return "\(index + 1) · \(panelTitle(panel)) \(issue)"
+        }
+    }
+
     func tabItem(_ tab: TabLayout, isActive: Bool) -> TabBar.Item {
-        TabBar.Item(id: tab.id, title: tab.name ?? tab.panels.first.map(title(of:)) ?? "新标签页", symbol: tab.panels.first.map(symbol(of:)) ?? "square.grid.2x2",
-                    isActive: isActive, isMarked: marks.contains(tab.id))
+        TabBar.Item(id: tab.id, title: tabTitle(tab), symbol: tab.panels.first.map(symbol(of:)) ?? "square.grid.2x2",
+                    isActive: isActive, isMarked: !marks.isEmpty && tab.panels.contains { marks.contains($0.id) }, isNamed: tab.name != nil)
     }
 
     private func symbol(of panel: PanelDescriptor) -> String {
@@ -361,7 +488,7 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
         }
     }
 
-    private func title(of panel: PanelDescriptor) -> String { content(panel.id)?.title ?? describe?(panel.kind) ?? "窗口" }
+    private func title(of panel: PanelDescriptor) -> String { content(panel.id)?.title ?? describe?(panel.kind) ?? "面板" }
 
     @objc private func systemDidWake() { panels.values.forEach { $0.content.systemDidWake() } }
 
@@ -386,11 +513,38 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     func menu(for id: UUID) -> NSMenu {
         let menu = NSMenu()
         guard let content = content(id) else { return menu }
+        if let status = content.status {
+            menu.addItem(NSMenuItem(title: status.text, action: nil, keyEquivalent: ""))
+            if let action = status.action {
+                menu.addItem(ActionItem(action.title) { [weak self] in
+                    // 打开菜单期间进程可能已经恢复，不能重放过期操作。
+                    guard let self, let current = self.content(id)?.status,
+                          current.text == status.text, current.action?.title == action.title else { return }
+                    focusChanged(id)
+                    current.action?.perform()
+                })
+            }
+            menu.addItem(.separator())
+        }
         if let views = content.views, views.available.count > 1 {
+            if !views.isPinned {
+                let region = NSMenuItem(title: "切换区域", action: nil, keyEquivalent: "")
+                let choices = NSMenu()
+                for view in views.available {
+                    choices.addItem(ActionItem(view.title, isOn: view == views.current) { views.select(view) })
+                }
+                region.submenu = choices
+                menu.addItem(region)
+            }
+            if !views.isPinned, !views.layouts.isEmpty {
+                let layout = NSMenuItem(title: "布局", action: nil, keyEquivalent: "")
+                layout.submenu = PanelHeader.layoutMenu(views)
+                menu.addItem(layout)
+            }
             menu.addItem(ActionItem(views.isPinned ? "取消固定" : "固定为\(views.current.title)", perform: views.togglePin))
         }
         for command in panelCommands?(id) ?? [] { menu.addItem(ActionItem(command.title, perform: command.perform)) }
-        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+        if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
         func item(_ title: String, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = .command, _ perform: @escaping (WorkbenchController) -> Void) {
             menu.addItem(ActionItem(title, key: key, modifiers: modifiers) { [weak self] in
                 guard let self else { return }
@@ -398,13 +552,33 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
                 perform(self)
             })
         }
-        item("向右分屏", "d") { $0.split(.right) }
-        item("向下分屏", "d", [.command, .shift]) { $0.split(.bottom) }
-        item("放大或还原", "\r", [.command, .shift]) { $0.toggleZoom(panel: id) }
+        item(content.views == nil ? "向右分屏" : "向右分屏（新终端）", "d") { $0.split(.right) }
+        item(content.views == nil ? "向下分屏" : "向下分屏（新终端）", "d", [.command, .shift]) { $0.split(.bottom) }
+        item(zoomTitle(for: id), "\r", [.command, .shift]) { $0.toggleZoom(panel: id) }
         item("移到新 macOS 窗口") { $0.moveToNewWindow(id) }
         menu.addItem(.separator())
-        item("关闭窗口", "w") { $0.requestClose(id) }
+        item("关闭面板", "w") { $0.requestClose(id) }
         return menu
+    }
+
+    private func zoomTitle(for id: UUID) -> String {
+        guard let tab = layout.tab(containing: id), tab.zoomed == id else { return "放大面板" }
+        return "还原（已隐藏 \(tab.panels.count - 1) 个面板）"
+    }
+
+    @objc public func panelMenu(_ sender: Any?) {
+        guard let id = focusedPanel, let header = panels[id]?.header else { return }
+        menu(for: id).popUp(positioning: nil, at: NSPoint(x: 8, y: header.bounds.height), in: header)
+    }
+
+    @objc public func allTabs(_ sender: Any?) {
+        if let id = focusedWindow { showAllTabs(in: id) }
+    }
+
+    func showAllTabs(in id: UUID) {
+        guard let window = window(id), window.attachedSheet == nil else { return }
+        activeWindow = id
+        showTabs?(window)
     }
 
     private func toggleZoom(panel id: UUID) {
@@ -442,6 +616,14 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     }
     /// 菜单项的 `tag` 为 1 到 9，9 固定指最后一个标签页。
     @objc public func selectTab(_ sender: NSMenuItem) { if let tab = tab(numbered: sender.tag) { activateTab(tab) } }
+    @objc public func findText(_ sender: Any?) {
+        if canFindFile, let id = focusedPanel { showTextSearch?(id) }
+    }
+
+    @objc public func findFile(_ sender: Any?) {
+        if canFindFile, let id = focusedPanel { showFileSearch?(id) }
+    }
+    @objc public func toggleDoubleShift(_ sender: Any?) { doubleShiftEnabled.toggle() }
     @objc public func search(_ sender: Any?) { showSearch?(focusedWindow.flatMap(window)) }
 
     private func tab(numbered number: Int) -> UUID? {
@@ -450,7 +632,23 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
     }
 
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleDoubleShift) {
+            item.state = doubleShiftEnabled ? .on : .off
+            return true
+        }
+        if item.action == #selector(previousPanel) { return previousPanelID != nil }
+        if item.action == #selector(allTabs) { return showTabs != nil && currentWindow != nil && focusedWindow.flatMap(window)?.attachedSheet == nil }
+        if item.action == #selector(newPanel(_:)) { item.title = "新建面板（\(destination(compact: true))）" }
+        if item.action == #selector(newTerminal) { item.title = "新建终端（\(destination())）" }
+        if item.action == #selector(toggleZoom(_:)) { item.title = focusedPanel.map(zoomTitle) ?? "放大面板" }
+        if item.action == #selector(findFile) { return canFindFile }
+        if item.action == #selector(findText) { return canFindFile && showTextSearch != nil }
         if item.action == #selector(selectTab) { return tab(numbered: item.tag) != nil }
+        if let action = item.action,
+           let split = [#selector(splitRight): "向右分屏", #selector(splitLeft): "向左分屏",
+                        #selector(splitDown): "向下分屏", #selector(splitUp): "向上分屏"][action] {
+            item.title = split + (focusedPanel.flatMap(content)?.views == nil ? "" : "（新终端）")
+        }
         return item.action.map(isEnabled) ?? true
     }
 
@@ -466,6 +664,10 @@ public final class WorkbenchController: NSObject, NSMenuItemValidation {
         case #selector(splitRight), #selector(splitLeft): return canSplitFocused(.right)
         case #selector(splitDown), #selector(splitUp): return canSplitFocused(.bottom)
         case #selector(toggleZoom(_:)), #selector(equalizePanels): return tabCount > 1
+        case #selector(focusLeft): return focusedPanel.flatMap { layout.neighbor(of: $0, toward: .left) } != nil
+        case #selector(focusRight): return focusedPanel.flatMap { layout.neighbor(of: $0, toward: .right) } != nil
+        case #selector(focusUp): return focusedPanel.flatMap { layout.neighbor(of: $0, toward: .top) } != nil
+        case #selector(focusDown): return focusedPanel.flatMap { layout.neighbor(of: $0, toward: .bottom) } != nil
         case #selector(detachPanel): return focusedPanel != nil && (currentWindow?.panels.count ?? 0) > 1
         default: return tabCount > 0
         }

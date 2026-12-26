@@ -15,10 +15,20 @@ enum LaunchTimeline {
         log.notice("\(stage, privacy: .public)：\(milliseconds, format: .fixed(precision: 0), privacy: .public) ms")
     }
 
-    /// 首个本地终端给出提示符，即可以输入。
+    /// 只观察已经挂载的本地终端。恢复项目布局时不额外启动 shell 或 SSH。
+    static func visibleTerminal(in workbench: WorkbenchController) -> TerminalPanel? {
+        for descriptor in workbench.layout.panels {
+            let content = workbench.content(descriptor.id)
+            if let terminal = (content as? TerminalPanel) ?? (content as? ProjectPanel)?.terminal,
+               terminal.session.isRunning, terminal.view.window != nil, !terminal.view.isHiddenOrHasHiddenAncestor {
+                return terminal
+            }
+        }
+        return nil
+    }
+
     static func markFirstTerminal(in workbench: WorkbenchController) {
-        let terminals = workbench.layout.panels.compactMap { workbench.content($0.id) as? TerminalPanel }
-        terminals.first?.session.onNextOutput { mark("终端可输入") }
+        visibleTerminal(in: workbench)?.session.onNextOutput { mark("终端可输入") }
     }
 
     private static var milliseconds: Double {

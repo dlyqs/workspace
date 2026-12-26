@@ -5,13 +5,16 @@ import SSHKit
 import WorkbenchKit
 import WorkspaceCore
 
-/// 打开列表中的一项。新窗口、空标签页和 ⌘P 显示同一份列表。
+/// 打开列表中的一项。新面板、空标签页和 ⌘P 显示同一份列表。
 struct OpenItem: Identifiable, Equatable {
-    enum Section: String { case create = "新建", projects = "项目", servers = "服务器", accounts = "账号" }
+    enum Section: String {
+        case opened = "已打开", tabs = "全部标签", navigation = "操作"
+        case create = "新建", projects = "项目", servers = "服务器", accounts = "账号"
+    }
     enum Action: Hashable {
         case terminal, chooseFolder, addServer, accounts
-        case reveal(UUID)
-        /// `again` 表示项目已打开，另开一个窗口。
+        case reveal(UUID), tab(UUID), navigation(String)
+        /// `again` 表示项目已打开，另开一个面板。
         case project(path: String, again: Bool)
         case server(UUID)
     }
@@ -20,11 +23,13 @@ struct OpenItem: Identifiable, Equatable {
     var symbol: String
     var title: String
     var note = ""
+    var subtitle = ""
     /// 不直接显示、但可用于筛选和提示的内容。
     var detail = ""
     var action: Action
 
     var id: Action { action }
+    var spokenLabel: String { [title, note, subtitle].filter { !$0.isEmpty }.joined(separator: "，") }
 }
 
 /// 除打开之外的操作，显示在“⋯”和右键菜单中。
@@ -40,7 +45,11 @@ struct OpenCommand: Identifiable {
 final class Launcher {
     let servers: SSHLibrary
     @ObservationIgnored let projects: ProjectCoordinator
-    @ObservationIgnored private let workbench: () -> WorkbenchController
+    @ObservationIgnored weak var navigationMenu: NSMenu?
+    @ObservationIgnored var presentConfirmation: (NSAlert, NSWindow, @escaping @MainActor () -> Void) -> Void = { alert, parent, confirm in
+        alert.beginSheetModal(for: parent) { if $0 == .alertSecondButtonReturn { confirm() } }
+    }
+    @ObservationIgnored let workbench: () -> WorkbenchController
     /// 已打开的项目与其首个窗口，随布局更新。
     private(set) var openProjects: [Opened] = []
     struct Opened: Equatable { var path: String; var panel: UUID }
@@ -62,14 +71,16 @@ final class Launcher {
     // MARK: 列表
 
     /// `query` 以空格分隔，各部分都要匹配。
-    func items(matching query: String = "") -> [OpenItem] {
+    func items(matching query: String = "") -> [OpenItem] { filter(items, matching: query) }
+
+    func filter(_ items: [OpenItem], matching query: String) -> [OpenItem] {
         let words = query.split(whereSeparator: \.isWhitespace)
         return items.filter { item in
-            words.allSatisfy { word in [item.title, item.note, item.detail, item.section.rawValue].contains { $0.localizedStandardContains(word) } }
+            words.allSatisfy { word in [item.title, item.note, item.subtitle, item.detail, item.section.rawValue].contains { $0.localizedStandardContains(word) } }
         }
     }
 
-    private var items: [OpenItem] {
+    var items: [OpenItem] {
         var result = [
             OpenItem(section: .create, symbol: "terminal", title: "终端", action: .terminal),
             OpenItem(section: .create, symbol: "folder.badge.plus", title: "打开文件夹", action: .chooseFolder),
@@ -82,7 +93,7 @@ final class Launcher {
             if let opened {
                 result.append(OpenItem(section: .projects, symbol: "arrow.right.square", title: name, note: "已打开，切换过去", detail: place, action: .reveal(opened.panel)))
             }
-            result.append(OpenItem(section: .projects, symbol: "folder", title: name, note: opened == nil ? place : "再开一个窗口", detail: place,
+            result.append(OpenItem(section: .projects, symbol: "folder", title: name, note: opened == nil ? place : "另开新面板", detail: place,
                                    action: .project(path: path, again: opened != nil)))
         }
         for server in servers.profiles {
@@ -96,7 +107,7 @@ final class Launcher {
     func commands(for item: OpenItem) -> [OpenCommand] {
         switch item.action {
         case let .project(path, again: false):
-            return [OpenCommand(title: "从列表移除") { [projects] in projects.library.forget(path) }]
+            return [OpenCommand(title: "从列表移除", isDestructive: true) { [weak self] in self?.confirmForget(path) }]
         case let .server(id):
             guard let profile = servers.profile(id) else { return [] }
             return [OpenCommand(title: "连接") { [weak self] in self?.connect(profile) },
@@ -116,8 +127,11 @@ final class Launcher {
         case .addServer: edit(nil)
         case .accounts: showAccounts(inNewTab: inNewTab)
         case let .reveal(panel): workbench().reveal(panel)
+        case let .tab(id):
+            if workbench().layout.window(ofTab: id)?.id == workbench().focusedWindow { workbench().activateTab(id) }
+        case let .navigation(key): performNavigation(key)
         case let .project(path, again):
-            if !projects.open(path, reuses: !again, inNewTab: inNewTab) { report("找不到文件夹", path) }
+            if !projects.open(path, reuses: !again, inNewTab: inNewTab) { report("无法打开文件夹", path + "\n请检查位置和访问权限，或按 ⌘O 重新选择。") }
         case let .server(id): if let profile = servers.profile(id) { connect(profile, inNewTab: inNewTab) }
         }
     }
@@ -135,15 +149,20 @@ final class Launcher {
         workbench().reveal(accountsPanel)
     }
 
-    func connect(_ profile: SSHProfile, inNewTab: Bool = false) {
+    func idleServer(_ profile: SSHProfile) -> UUID? {
         let workbench = workbench()
         // 恢复后尚未连接的同一配置面板直接复用。编辑过的配置需要新面板才能生效。
-        let idle = inNewTab ? nil : workbench.layout.panels.first {
+        return workbench.layout.panels.first {
             // 后台标签页中的面板可能还没有创建内容。
             guard let panel = workbench.content($0.id) as? SSHPanel else { return workbench.content($0.id) == nil && $0.kind == .ssh(profileID: profile.id) }
             return panel.session.profile == profile && !panel.session.isActive
-        }
-        let id = idle?.id ?? workbench.open(.ssh(profileID: profile.id), inNewTab: inNewTab)
+        }?.id
+    }
+
+    func connect(_ profile: SSHProfile, inNewTab: Bool = false) {
+        let workbench = workbench()
+        let idle = inNewTab ? nil : idleServer(profile)
+        let id = idle ?? workbench.open(.ssh(profileID: profile.id), inNewTab: inNewTab)
         workbench.reveal(id)
         (workbench.content(id) as? SSHPanel)?.connect()
     }
@@ -155,14 +174,25 @@ final class Launcher {
         presentSheet(in: window) { SSHProfileForm(draft: SSHProfileDraft(library: servers, original: profile, finish: $0)) }
     }
 
+    private func confirmForget(_ path: String) {
+        guard let window = hostWindow, let record = projects.library.records.first(where: { $0.path == path }) else { return }
+        let alert = NSAlert.confirming("从最近项目移除“\(record.name)”？",
+                                       detail: path + "\n同时清除本项目的最近文件、信任和目录展开记录。磁盘上的文件不受影响。", action: "移除")
+        presentConfirmation(alert, window) { [weak self] in
+            guard let self, !openProjects.contains(where: { $0.path == path }),
+                  projects.library.records.contains(record) else { return }
+            projects.library.forget(path)
+        }
+    }
+
     private func confirmDelete(_ profile: SSHProfile) {
         guard let window = hostWindow else { return }
-        let alert = NSAlert()
-        alert.messageText = "删除此服务器？"
-        alert.informativeText = "将删除“\(profile.name)”的配置和钥匙串中的密码。已打开的连接不受影响。"
-        alert.addButton(withTitle: "删除").hasDestructiveAction = true
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { [weak self] in if $0 == .alertFirstButtonReturn { self?.delete(profile.id) } }
+        let alert = NSAlert.confirming("删除服务器“\(profile.name)”？",
+                                       detail: "将删除此配置和钥匙串中的密码。已打开的连接不受影响。", action: "删除")
+        presentConfirmation(alert, window) { [weak self] in
+            guard let self, servers.profile(profile.id) == profile else { return }
+            delete(profile.id)
+        }
     }
 
     private func delete(_ id: UUID) {
@@ -193,6 +223,9 @@ final class OpenListModel {
     let launcher: Launcher
     /// 搜索时首项默认选中，回车即可打开。
     @ObservationIgnored let isSearch: Bool
+    let tabsOnly: Bool
+    // 浮层打开时固定候选身份，不能因后台标题变化把回车投到另一行。
+    private let snapshot: [OpenItem]?
     var query = "" { didSet { if query != oldValue { selection = isSearch ? 0 : nil } } }
     private(set) var selection: Int?
     var hovered: OpenItem.Action?
@@ -202,13 +235,31 @@ final class OpenListModel {
     /// 方向键改变选中项后调用。
     @ObservationIgnored var onMove: ((OpenItem) -> Void)?
 
-    init(launcher: Launcher, isSearch: Bool = false) {
+    init(launcher: Launcher, isSearch: Bool = false, tabsOnly: Bool = false) {
+        self.tabsOnly = tabsOnly
+        snapshot = tabsOnly ? launcher.tabItems() : (isSearch ? launcher.searchItems() : nil)
         self.launcher = launcher
         self.isSearch = isSearch
         selection = isSearch ? 0 : nil
     }
 
-    var items: [OpenItem] { launcher.items(matching: query) }
+    var items: [OpenItem] {
+        guard let snapshot else { return launcher.items(matching: query) }
+        if !tabsOnly, query.hasPrefix(">") {
+            return launcher.filter(launcher.navigationItems(), matching: String(query.dropFirst()))
+        }
+        return launcher.filter(snapshot, matching: query)
+    }
+
+    var emptyTitle: String {
+        if tabsOnly { return "没有匹配的标签页" }
+        return query.hasPrefix(">") ? "没有匹配的可用操作" : "没有匹配的面板或打开项"
+    }
+
+    var hint: String {
+        guard let selected else { return "Esc 取消" }
+        return launcher.hint(for: selected)
+    }
     var selected: OpenItem? {
         let items = items
         return selection.flatMap { items.isEmpty ? nil : items[min($0, items.count - 1)] }

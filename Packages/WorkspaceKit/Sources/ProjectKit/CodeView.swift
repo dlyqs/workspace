@@ -9,30 +9,65 @@ final class CodeContent: Sendable {
     let lineCount: Int
     /// 差异才有。文件阅读只显示连续行号。
     let diff: [GitDiff.Line]?
+    let firstAddition: GitDiff.Line?
     let digits: Int
 
     private static let longestLine = 5000
+    let focusedRange: NSRange?
 
-    init(file text: String) {
+    init(file text: String, focus: TextHit? = nil) {
         diff = nil
+        firstAddition = nil
         if let count = Self.plainLineCount(text) {
+            focusedRange = focus.map { NSRange(location: $0.absoluteOffset, length: $0.match.utf16.count) }
             self.text = text
             lineCount = count
             digits = String(count).count
             return
         }
         // 按字节切分。Swift 把 \r\n 视为一个字符，按字符切分会漏掉 Windows 换行。
-        let lines = text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).map { Self.clean(String(decoding: $0, as: UTF8.self)) }
-        self.text = lines.joined(separator: "\n")
-        lineCount = lines.count
-        digits = String(max(1, lines.count)).count
+        var shown = "", target: NSRange?, number = 0
+        shown.reserveCapacity(text.utf8.count)
+        for bytes in text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false) {
+            if number > 0 { shown.append("\n") }
+            number += 1
+            var row = String(decoding: bytes, as: UTF8.self)
+            if let focus, focus.line == number {
+                var column = focus.offset
+                // 超长行只在本次定位时改为显示命中附近，避免截掉所查文字或让原生文本系统排版整行。
+                if column + focus.match.utf16.count > Self.longestLine {
+                    row = focus.before + focus.match + focus.after
+                    column = focus.before.utf16.count
+                }
+                target = NSRange(location: shown.utf16.count + column, length: focus.match.utf16.count)
+            }
+            shown += Self.clean(row)
+        }
+        focusedRange = target
+        self.text = shown
+        lineCount = number
+        digits = String(number).count
     }
 
     init(diff: GitDiff) {
+        focusedRange = nil
         text = diff.lines.map { Self.clean($0.text) }.joined(separator: "\n")
         lineCount = diff.lines.count
         self.diff = diff.lines
+        firstAddition = diff.lines.first { $0.kind == .added && $0.new != nil }
         digits = String(max(1, diff.lines.map { max($0.old ?? 0, $0.new ?? 0) }.max() ?? 1)).count
+    }
+
+    /// 差异可能在点击之前已经过期。仅在后台核对目标行，避免在主线程遍历长文件。
+    func matches(_ line: GitDiff.Line) -> Bool {
+        guard let number = line.new, number > 0, number <= lineCount else { return false }
+        var rest = text.utf8[...]
+        for _ in 1..<number {
+            guard let end = rest.firstIndex(of: 10) else { return false }
+            rest = rest[rest.index(after: end)...]
+        }
+        let expected = line.text.hasSuffix("␍") ? String(line.text.dropLast()) : line.text
+        return rest.prefix(while: { $0 != 10 }).elementsEqual(Self.clean(expected).utf8)
     }
 
     /// 多数文件无需替换任何字符。先整体扫描一遍，避免为每行分配字符串。需要替换时返回 nil。
@@ -75,8 +110,17 @@ struct CodeView: NSViewRepresentable {
     /// 标识相同时保留滚动位置，例如文件被外部修改后刷新。
     let identity: String
 
+    var jump: FileViewerModel.Jump?
+    var onScroll: ((Double) -> Void)?
+    var onOpenLine: ((GitDiff.Line) -> Void)?
+
     func makeNSView(context: Context) -> CodeContainer { CodeContainer() }
-    func updateNSView(_ view: CodeContainer, context: Context) { view.show(content, identity: identity) }
+    func updateNSView(_ view: CodeContainer, context: Context) {
+        view.onScroll = onScroll
+        view.textView.onOpenLine = onOpenLine
+        view.show(content, identity: identity)
+        view.follow(jump)
+    }
 }
 
 final class CodeContainer: NSView {
@@ -91,6 +135,52 @@ final class CodeContainer: NSView {
     /// 用户滚动后顶部对应的行，从 1 开始。
     var onScroll: ((Double) -> Void)?
     private var isScrolling = false
+    private var lastJump: UUID?
+    private var pendingJump: FileViewerModel.Jump?
+    private var lastBounds: NSRect = .zero
+    private var attaching = false
+    private var savedOrigin = NSPoint.zero
+
+    // SwiftUI 可能先排版再挂载。AppKit 更换 backing 时会在两次回调之间把 clip view 的原点重置。
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        savedOrigin = scroll.contentView.bounds.origin
+        attaching = true
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { attaching = false; return }
+        // 视图挂载回调结束后 SwiftUI 仍会重置 clip view。等本轮挂载结束再恢复位置。
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, self.window === window else { return }
+            scroll.contentView.scroll(to: savedOrigin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            attaching = false
+        }
+    }
+
+    func follow(_ jump: FileViewerModel.Jump?) {
+        guard let jump, lastJump != jump.id else { return }
+        pendingJump = jump
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    func highlight(_ line: Int) {
+        textView.highlightedLine = line
+        if let range = content?.focusedRange, NSMaxRange(range) <= textView.string.utf16.count {
+            textView.setSelectedRange(range)
+            textView.scrollRangeToVisible(range)
+            savedOrigin.x = scroll.contentView.bounds.minX
+        }
+        let token = UUID()
+        textView.highlightToken = token
+        Task { [weak textView] in
+            try? await Task.sleep(for: .seconds(1.5))
+            if textView?.highlightToken == token { textView?.highlightedLine = nil }
+        }
+    }
 
     init() {
         let storage = NSTextStorage(), layout = NSLayoutManager()
@@ -143,12 +233,25 @@ final class CodeContainer: NSView {
         let height = CGFloat(content?.lineCount ?? 0) * Self.lineHeight
         textView.minSize = NSSize(width: scroll.contentSize.width, height: max(scroll.contentSize.height, height))
         if textView.frame.height < textView.minSize.height { textView.setFrameSize(NSSize(width: textView.frame.width, height: textView.minSize.height)) }
+        if let jump = pendingJump, bounds.height > 0, bounds.width > 0 {
+            pendingJump = nil
+            lastJump = jump.id
+            let y = min(max(0, CGFloat(jump.line - 1) * Self.lineHeight), max(0, height - scroll.contentSize.height))
+            savedOrigin = NSPoint(x: 0, y: y)
+            scroll.contentView.scroll(to: savedOrigin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            if jump.highlight { highlight(jump.line) }
+        }
     }
 
     @objc private func scrolled() {
-        gutter.offset = scroll.contentView.bounds.minY
+        let previous = lastBounds
+        lastBounds = scroll.contentView.bounds
+        gutter.offset = lastBounds.minY
         gutter.needsDisplay = true
-        if !isScrolling { onScroll?(topLine) }
+        guard !attaching, !isScrolling, pendingJump == nil, previous.minY != lastBounds.minY,
+              previous.size == lastBounds.size, !isHiddenOrHasHiddenAncestor else { return }
+        onScroll?(topLine)
     }
 
     var topLine: Double { max(0, scroll.contentView.bounds.minY) / Self.lineHeight + 1 }
@@ -160,7 +263,8 @@ final class CodeContainer: NSView {
         isScrolling = true
         defer { isScrolling = wasScrolling }
         let limit = max(0, CGFloat(content.lineCount) * Self.lineHeight - scroll.contentSize.height)
-        scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: min(max(0, (line - 1) * Self.lineHeight), limit)))
+        savedOrigin = NSPoint(x: scroll.contentView.bounds.minX, y: min(max(0, (line - 1) * Self.lineHeight), limit))
+        scroll.contentView.scroll(to: savedOrigin)
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
@@ -173,6 +277,7 @@ final class CodeContainer: NSView {
         defer { isScrolling = wasScrolling }
         self.content = content
         self.identity = identity
+        textView.highlightedLine = nil
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = Self.lineHeight
         style.maximumLineHeight = Self.lineHeight
@@ -204,10 +309,35 @@ final class CodeContainer: NSView {
 }
 
 final class CodeTextView: NSTextView {
+    var highlightedLine: Int? { didSet { needsDisplay = true } }
+    var highlightToken: UUID?
     var lines: [GitDiff.Line]? { didSet { needsDisplay = true } }
+    var onOpenLine: ((GitDiff.Line) -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event)
+        let y = convert(event.locationInWindow, from: nil).y
+        let row = Int(y / CodeContainer.lineHeight)
+        guard let lines, lines.indices.contains(row), onOpenLine != nil, let number = lines[row].new else { return menu }
+        let result = menu?.copy() as? NSMenu ?? NSMenu()
+        let item = NSMenuItem(title: "在文件中查看第 \(number) 行", action: #selector(openLine(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = lines[row]
+        result.insertItem(.separator(), at: 0)
+        result.insertItem(item, at: 0)
+        return result
+    }
+
+    @objc private func openLine(_ sender: NSMenuItem) {
+        if let line = sender.representedObject as? GitDiff.Line { onOpenLine?(line) }
+    }
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        if let line = highlightedLine {
+            NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
+            NSRect(x: rect.minX, y: CGFloat(line - 1) * CodeContainer.lineHeight, width: rect.width, height: CodeContainer.lineHeight).fill(using: .sourceOver)
+        }
         guard let lines, !lines.isEmpty else { return }
         let height = CodeContainer.lineHeight
         for index in max(0, Int(rect.minY / height))...max(0, Int(rect.maxY / height)) where index < lines.count {

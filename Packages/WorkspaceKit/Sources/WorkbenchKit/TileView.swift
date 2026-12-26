@@ -12,6 +12,7 @@ final class TileView: NSView {
     /// 空标签页中显示的内容。
     let empty: NSView?
     private var drop: DropTarget?
+    var onPlacementChange: ((String) -> Void)?
 
     init(workbench: WorkbenchController, empty: NSView?) {
         self.workbench = workbench
@@ -58,6 +59,9 @@ final class TileView: NSView {
             // 隐藏的面板保持原尺寸，终端内的程序不会因切换标签页而重排。
             if let frame = frames[id], frame.width > 0, frame.height > 0 { view.frame = backingAlignedRect(frame, options: .alignAllEdgesNearest) }
             view.isHidden = frames[id] == nil
+        }
+        if let tab, tab.root != nil {
+            onPlacementChange?(WorkbenchController.destination(for: tab, size: area.size, compact: true))
         }
         empty?.isHidden = tab?.root != nil
         empty?.frame = bounds

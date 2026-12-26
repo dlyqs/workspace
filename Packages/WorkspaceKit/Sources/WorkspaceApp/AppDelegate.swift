@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var projects = ProjectCoordinator(library: ProjectLibrary(paths: paths), workbench: { [unowned self] in workbench })
     private lazy var launcher = Launcher(servers: library, projects: projects, workbench: { [unowned self] in workbench })
     private lazy var search = SearchPalette(launcher: launcher)
+    private lazy var files = FilePalette(projects: projects)
     private lazy var projectCommands = ProjectCommands(coordinator: projects)
 
     /// 通过打开文件启动时，文件先于布局恢复送达。
@@ -27,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make(workbench: workbench, projects: projectCommands)
+        launcher.navigationMenu = NSApp.mainMenu
         LaunchTimeline.mark("程序就绪")
         workbench.restore()
         NSApp.activate()
@@ -51,12 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let warnings = workbench.closeWarnings + projects.runningOperations
         if !warnings.isEmpty {
-            let alert = NSAlert()
-            alert.messageText = "退出 Workspace？"
-            alert.informativeText = warnings.joined(separator: "\n") + "\n退出后这些程序将结束。"
-            alert.addButton(withTitle: "退出")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+            let alert = NSAlert.confirming("退出 Workspace 并关闭所有窗口？",
+                                           detail: warnings.joined(separator: "\n") + "\n退出会中断这些程序、连接或操作。", action: "退出")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         }
         Task {
             await workbench.shutdown()
@@ -88,16 +87,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         workbench.describe = { [unowned self] in describe($0) }
         workbench.panelCommands = { [unowned self] in projects.commands(for: $0) }
-        workbench.showSearch = { [unowned self] in search.toggle(over: $0) }
-        workbench.onLayoutChange = { [unowned self] in launcher.layoutChanged() }
+        workbench.showSearch = { [unowned self] in
+            files.close()
+            search.toggle(over: $0)
+        }
+        workbench.showTabs = { [unowned self] in
+            files.close()
+            search.toggle(over: $0, tabsOnly: true)
+        }
+        workbench.showFileSearch = { [unowned self] in
+            search.close()
+            files.toggle($0)
+        }
+        workbench.showTextSearch = { [unowned self] in
+            search.close()
+            files.toggle($0, text: true)
+        }
+        workbench.onLayoutChange = { [unowned self] in
+            files.checkOrigin()
+            launcher.layoutChanged()
+        }
         return workbench
     }
 
     private func describe(_ kind: PanelDescriptor.Kind) -> String {
         switch kind {
-        case .terminal: "终端"
+        case let .terminal(directory): directory.map { ($0 as NSString).lastPathComponent } ?? "终端"
         case .accounts: "账号"
-        case .blank: "新窗口"
+        case .blank: "新面板"
         case let .ssh(id): library.profile(id)?.name ?? "服务器"
         case let .project(pane): (pane.path as NSString).lastPathComponent
         }
@@ -110,10 +127,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .blank: return BlankPanel(id: panel.id, launcher: launcher, workbench: { [unowned self] in workbench })
         case .project:
             return projects.makeContent(panel) ?? MissingPanel(kind: panel.kind, title: describe(panel.kind), message: "找不到项目文件夹", symbol: "folder.badge.questionmark",
-                                                               hint: "它可能已被移走。可关闭此窗口，或重新打开文件夹。")
+                                                               hint: "它可能已被移走。可关闭此面板，或重新打开文件夹。")
         case let .ssh(id):
             guard let profile = library.profile(id) else {
-                return MissingPanel(kind: panel.kind, title: "服务器", message: "连接配置已删除", symbol: "server.rack", hint: "可关闭此窗口，或在新窗口中重新添加服务器。")
+                return MissingPanel(kind: panel.kind, title: "服务器", message: "连接配置已删除", symbol: "server.rack", hint: "可关闭此面板，或在新面板中重新添加服务器。")
             }
             return SSHPanel(profile: profile, environment: SSHEnvironment(
                 helper: Self.helperURL,

@@ -91,6 +91,15 @@ public enum AccountText {
         }
     }
 
+    static func displayName(_ account: AccountState) -> String {
+        account.record.alias ?? account.record.identity?.maskedEmail ?? account.record.service.displayName
+    }
+
+    static func lastSuccess(_ account: AccountState, at now: Date) -> String {
+        guard let sampled = account.snapshot?.sampledAt else { return "尚未成功读取额度" }
+        return "上次成功更新于" + moment(sampled, from: now)
+    }
+
     static func removalNotice(_ account: AccountState) -> String {
         let history = "将删除本机的额度历史\(account.record.ownsLogin ? "，并登出本应用为它单独保存的登录" : "")。"
         guard let client = account.clients.first else { return history + "其他应用中的登录不受影响。" }

@@ -14,8 +14,12 @@ struct FileTreeView: View {
             ContentUnavailableView("无法读取文件夹", systemImage: "folder.badge.questionmark", description: Text("它可能已被移走，或没有访问权限。"))
         } else {
             ScrollViewReader { proxy in
-                List(tree.rows, selection: $model.treeSelection) { row in
+                List(tree.rows, selection: selection) { row in
                     FileRow(row: row, change: changes[row.id]) { tree.toggle(row.id) }
+                        .contentShape(.rect)
+                        .simultaneousGesture(TapGesture().onEnded {
+                            if !row.entry.isDirectory { model.showFile(row.id) }
+                        })
                         .tag(row.id)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 0, leading: CGFloat(row.depth) * 14 + 4, bottom: 0, trailing: 8))
@@ -27,10 +31,11 @@ struct FileTreeView: View {
                 } primaryAction: { paths in
                     if let path = paths.first { open(path) }
                 }
-                .onChange(of: model.treeSelection) { _, path in
-                    // 单击文件即显示。跟随当前文件的选中变化不再重复打开。
-                    guard let path, path != model.file, let row = tree.rows.first(where: { $0.id == path }), !row.entry.isDirectory else { return }
-                    model.showFile(path)
+                .onKeyPress(.return) { model.confirmTreeSelection(); return .handled }
+                .onKeyPress(.escape) {
+                    guard model.preview != nil else { return .ignored }
+                    model.cancelPreview()
+                    return .handled
                 }
                 .onChange(of: model.revealed, initial: true) { _, path in
                     guard let path else { return }
@@ -41,6 +46,22 @@ struct FileTreeView: View {
         }
     }
 
+    // 只观察列表发起的选择。定位目录和历史回放直接设置模型，不会再打开一次。
+    private var selection: Binding<String?> {
+        Binding(get: { model.treeSelection }, set: { path in
+            guard let path, let row = tree.rows.first(where: { $0.id == path }) else { return }
+            if row.entry.isDirectory {
+                model.cancelPreview()
+                model.treeSelection = path
+            } else if path != model.file {
+                model.previewFile(path)
+            } else {
+                model.cancelPreview()
+                model.treeSelection = path
+            }
+        })
+    }
+
     private func open(_ path: String) {
         guard let row = tree.rows.first(where: { $0.id == path }) else { return }
         if row.entry.isDirectory { tree.toggle(path) } else { model.showFile(path) }
@@ -48,13 +69,14 @@ struct FileTreeView: View {
 
     @ViewBuilder private func menu(_ path: String) -> some View {
         let isDirectory = tree.rows.first { $0.id == path }?.entry.isDirectory ?? false
-        if !isDirectory { Button("在新窗口打开") { model.openInNewWindow(path) } }
+        if !isDirectory {
+            Button("打开") { model.showFile(path) }
+            Button("在新面板打开") { model.openInNewWindow(path) }
+            Button("用默认程序打开") { model.openExternally(path) }
+        }
         Button("在此处打开终端") { model.host.openTerminal(isDirectory ? path : (path as NSString).deletingLastPathComponent) }
         Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
-        Button("拷贝路径") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(path, forType: .string)
-        }
+        PathCommands(path: path, model: model)
     }
 
     private var changedPaths: [String: GitFileChange] {
@@ -158,7 +180,9 @@ private struct ChangeList: View {
             if status.changes.isEmpty {
                 ContentUnavailableView("没有变更", systemImage: "checkmark.circle").frame(maxHeight: .infinity)
             } else {
-                List(selection: $model.selectedChange) {
+                List(selection: Binding(get: { model.selectedChange }, set: { id in
+                    if let change = status.changes.first(where: { $0.id == id }) { model.show(change) }
+                })) {
                     ForEach(GitFileChange.Area.allCases, id: \.self) { area in
                         let changes = status.changes(in: area)
                         if !changes.isEmpty {
@@ -175,9 +199,6 @@ private struct ChangeList: View {
                 .environment(\.defaultMinListRowHeight, 22)
                 .contextMenu(forSelectionType: GitFileChange.ID.self) { ids in
                     menu(status.changes.filter { ids.contains($0.id) })
-                }
-                .onChange(of: model.selectedChange) { _, id in
-                    if let change = status.changes.first(where: { $0.id == id }) { model.show(change) }
                 }
             }
         } else {
@@ -228,8 +249,8 @@ private struct ChangeList: View {
             }
             .disabled(!session.isReady)
             Divider()
-            Button("打开文件") { model.showFile(session.absolutePath(change.path)) }
-            Button("用默认程序打开") { model.host.openExternally(session.absolutePath(change.path)) }
+            Button("查看当前工作树文件") { model.viewSource(change) }
+            Button("用默认程序打开") { model.openExternally(session.absolutePath(change.path)) }
         }
     }
 }

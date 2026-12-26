@@ -15,6 +15,27 @@ public enum ProjectView: String, Codable, Sendable, CaseIterable {
 
 public enum GitSection: String, Codable, Sendable, CaseIterable { case changes, log }
 
+public enum ProjectArrangement: String, CaseIterable, Sendable {
+    case single, contentTerminal, comparison, comparisonTerminal
+
+    public var comparesFiles: Bool { self == .comparison || self == .comparisonTerminal }
+    public var hasTerminal: Bool { self == .contentTerminal || self == .comparisonTerminal }
+
+    public var title: String {
+        switch self {
+        case .single: "单视图"
+        case .contentTerminal: "内容 + 终端"
+        case .comparison: "文件 + Git"
+        case .comparisonTerminal: "文件 + Git + 终端"
+        }
+    }
+
+    public static func terminalFraction(_ value: Double?) -> Double {
+        guard let value, value.isFinite else { return 1.0 / 3 }
+        return min(0.75, max(0.18, value))
+    }
+}
+
 /// 项目窗口的可恢复状态。
 public struct ProjectPane: Codable, Equatable, Sendable {
     public var path: String
@@ -26,6 +47,18 @@ public struct ProjectPane: Codable, Equatable, Sendable {
     /// 终端当前目录。为 nil 时使用项目目录。
     public var directory: String?
 
+    // v2 的可选扩展。用原始值保存，以便未知模式只回退这个面板。
+    private var arrangementName: String?
+    public var arrangement: ProjectArrangement {
+        get { isPinned ? .single : arrangementName.flatMap(ProjectArrangement.init(rawValue:)) ?? .single }
+        set { arrangementName = newValue == .single ? nil : newValue.rawValue }
+    }
+    public var fileFraction: Double?
+    public var terminalFraction: Double?
+    public var terminalCollapsed: Bool?
+    public var previousRegion: ProjectView?
+    public var lastContent: ProjectView?
+
     public init(path: String, view: ProjectView = .terminal, isPinned: Bool = false, section: GitSection = .changes,
                 file: String? = nil, directory: String? = nil) {
         self.path = path
@@ -34,6 +67,23 @@ public struct ProjectPane: Codable, Equatable, Sendable {
         self.section = section
         self.file = file
         self.directory = directory
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        path = try fields.decode(String.self, forKey: .path)
+        view = try fields.decode(ProjectView.self, forKey: .view)
+        isPinned = try fields.decode(Bool.self, forKey: .isPinned)
+        section = try fields.decode(GitSection.self, forKey: .section)
+        file = try fields.decodeIfPresent(String.self, forKey: .file)
+        directory = try fields.decodeIfPresent(String.self, forKey: .directory)
+        // 新字段单独容错，避免一个未知的新区域或损坏的比例隔离整份 v2。
+        arrangementName = try? fields.decode(String.self, forKey: .arrangementName)
+        fileFraction = try? fields.decode(Double.self, forKey: .fileFraction)
+        terminalFraction = try? fields.decode(Double.self, forKey: .terminalFraction)
+        terminalCollapsed = try? fields.decode(Bool.self, forKey: .terminalCollapsed)
+        previousRegion = try? fields.decode(ProjectView.self, forKey: .previousRegion)
+        lastContent = try? fields.decode(ProjectView.self, forKey: .lastContent)
     }
 }
 

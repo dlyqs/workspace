@@ -10,10 +10,12 @@ struct MarkdownPane: NSViewRepresentable {
     let resources: MarkdownResources
     let jump: FileViewerModel.Jump?
     let onLink: (String) -> Void
+    var onScroll: ((Double) -> Void)?
 
     func makeNSView(context: Context) -> MarkdownContainer { MarkdownContainer() }
     func updateNSView(_ view: MarkdownContainer, context: Context) {
         view.reader.onLink = onLink
+        view.onScroll = onScroll
         view.show(content, source: source, mode: mode, identity: identity, resources: resources)
         view.follow(jump)
     }
@@ -36,11 +38,13 @@ final class MarkdownContainer: NSView {
     private var identity: String?
     private var resources: MarkdownResources?
     private var jump: FileViewerModel.Jump?
+    var onScroll: ((Double) -> Void)?
     /// 阅读视图尚未载入当前内容。仅看源码时不排版。
     private var isStale = true
 
     init() {
         super.init(frame: .zero)
+        code.textView.setAccessibilityLabel("Markdown 源码")
         divider.boxType = .separator
         [code, reader, divider].forEach(addSubview)
         code.onScroll = { [weak self] in self?.scrolled($0, isReader: false) }
@@ -93,12 +97,14 @@ final class MarkdownContainer: NSView {
         self.jump = jump
         line = Double(jump.line)
         align()
+        if jump.highlight && showsCode { code.highlight(jump.line) }
     }
 
     private func scrolled(_ line: Double, isReader: Bool) {
         // 隐藏或调整尺寸时的位置变化不是用户操作。
         guard !isArranging, isReader ? showsReader : showsCode else { return }
         self.line = line
+        onScroll?(line)
         guard showsReader, showsCode else { return }
         if isReader { code.scroll(toLine: line) } else { reader.scroll(toLine: line) }
     }

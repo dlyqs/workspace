@@ -20,10 +20,10 @@ public struct AccountsView: View {
         } message: { Text(AccountText.signInNotice($0) ?? "") }
         .confirmationDialog("移除此账号？", isPresented: presence($model.removing), presenting: model.removing) { account in
             Button("移除", role: .destructive) { model.remove(account.id) }
-        } message: { Text(AccountText.removalNotice($0)) }
+        } message: { Text("“\(AccountText.displayName($0))” · \(AccountText.removalNotice($0))") }
         .confirmationDialog("清除额度历史？", isPresented: presence($model.clearing), presenting: model.clearing) { account in
             Button("清除", role: .destructive) { model.clearHistory(account.id) }
-        } message: { _ in Text("只删除本机记录的用量变化，账号不受影响。") }
+        } message: { Text("只删除“\(AccountText.displayName($0))”在本机记录的用量变化，账号和登录不受影响。") }
         .alert("账号别名", isPresented: presence($model.renaming), presenting: model.renaming) { account in
             TextField("别名", text: $model.draftAlias)
             Button("保存") { model.commitRename(account.id) }
@@ -38,7 +38,8 @@ public struct AccountsView: View {
             // 列宽不小于 320，过宽时不再拉伸，避免进度条横贯整个屏幕。
             let count = max(1, Int((width + spacing) / (320 + spacing)))
             let columns = Array(repeating: GridItem(.flexible(minimum: 0, maximum: 460), spacing: spacing, alignment: .top), count: count)
-            ScrollView {
+            // 极窄面板仍可水平滚到刷新和恢复入口。
+            ScrollView(width < 300 ? [.horizontal, .vertical] : .vertical) {
                 VStack(alignment: .leading, spacing: 24) {
                     ForEach(model.sections) { section in
                         VStack(alignment: .leading, spacing: 10) {
@@ -50,6 +51,7 @@ public struct AccountsView: View {
                         }
                     }
                 }
+                .frame(width: max(300, width), alignment: .leading)
                 .padding(.horizontal, margin).padding(.top, 4).padding(.bottom, 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }

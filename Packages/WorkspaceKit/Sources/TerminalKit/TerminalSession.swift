@@ -100,15 +100,19 @@ public final class TerminalSession {
     public func close() async {
         guard case let .running(pid) = state else { return }
         let device = device
-        if let device { TerminalProcesses.signal(SIGHUP, device: device) } else { kill(pid, SIGHUP) }
+        func members() -> [pid_t] {
+            device.map { TerminalProcesses.attached(to: $0, session: pid) } ?? []
+        }
+        func signal(_ signal: Int32, to members: [pid_t]) {
+            for member in members where getsid(member) == pid { kill(member, signal) }
+            // 启动后可能还没建立控制终端。退出回调也可能已在同一视图启动了新会话。
+            if !members.contains(pid), view.process.shellPid == pid { kill(pid, signal) }
+        }
+        signal(SIGHUP, to: members())
         for step in 0..<100 {
-            // 只要设备仍被占用就继续等待，shell 先退出不代表后台任务已结束。
-            let remaining = device.map(TerminalProcesses.attached) ?? []
-            if !isRunning, remaining.isEmpty { return }
-            if step == 50 {
-                if let device { TerminalProcesses.signal(SIGKILL, device: device) }
-                if isRunning, view.process.shellPid > 0 { kill(view.process.shellPid, SIGKILL) }
-            }
+            let remaining = members()
+            if state != .running(pid: pid), remaining.isEmpty { return }
+            if step == 50 { signal(SIGKILL, to: remaining) }
             try? await Task.sleep(for: .milliseconds(10))
         }
     }

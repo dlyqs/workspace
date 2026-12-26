@@ -7,6 +7,12 @@ import TerminalKit
 import WorkbenchKit
 import WorkspaceCore
 
+private func reportTiming(_ name: String, _ samples: [Double]) {
+    guard let first = samples.first, let longest = samples.max() else { return }
+    print(String(format: "\(name) n=%d 首次 %.2f / P50 %.2f / P95 %.2f / 最长 %.2f ms",
+                 samples.count, first, percentile(samples, 0.5), percentile(samples, 0.95), longest))
+}
+
 /// 只用于占位的面板，内容由调用方给出。
 @MainActor private final class BenchPanel: PanelContent {
     let view: NSView
@@ -170,7 +176,13 @@ private func prepareProject(_ project: URL) throws {
         layout.insert(panel(.accounts), at: .bottom, of: c.id)
     }, prepare: prepareProject)
     let own = Bundle.main.executablePath!, names = ["A", "B", "C", "D"]
-    for name in names { bench.terminals[name]!.launch(.loginShell(directory: nil)) }
+    for name in names {
+        // 输出命令只进入夹具的临时 shell，避免保存到用户的历史记录。
+        var shell = LaunchSpec.loginShell(directory: bench.root.path)
+        shell.environment["HOME"] = bench.root.path
+        shell.environment["ZDOTDIR"] = bench.root.path
+        bench.terminals[name]!.launch(shell)
+    }
     try await Task.sleep(for: .seconds(4))
     bench.contents.forEach(draw)
     try await Task.sleep(for: .seconds(1))
@@ -195,6 +207,8 @@ private func prepareProject(_ project: URL) throws {
         }
         try await Task.sleep(for: .milliseconds(4))
     }
+    reportTiming("重排", layouts)
+    reportTiming("重排与绘制", frames)
     print(String(format: "调整窗口尺寸　重排 中位数 %.1f / P95 %.1f / 最长 %.1f ms，连同位图绘制 P95 %.1f ms",
                  percentile(layouts, 0.5), percentile(layouts, 0.95), layouts.max()!, percentile(frames, 0.95)))
     for (name, samples) in panels.sorted(by: { $0.key < $1.key }) { print(String(format: "  \(name) 绘制 P95 %.1f ms", percentile(samples, 0.95))) }
@@ -210,6 +224,7 @@ private func prepareProject(_ project: URL) throws {
             samples.append(milliseconds(since: start))
             try await Task.sleep(for: .milliseconds(2))
         }
+        reportTiming("滚动 \(name)", samples)
         print(String(format: "滚动 \(name)　P95 %.1f / 最长 %.1f ms", percentile(samples, 0.95), samples.max()!))
     }
 
@@ -242,6 +257,8 @@ private func prepareProject(_ project: URL) throws {
         }
     }
     let elapsed = milliseconds(since: begin) / 1000
+    reportTiming("回显到缓冲区", echoes)
+    reportTiming("主线程间隔", gaps)
     print(String(format: "四路输出 %.0f 秒　回显到缓冲区 P95 %.1f ms，单终端绘制 P95 %.1f ms，主线程间隔 P95 %.1f / 最长 %.1f ms，CPU %.0f%%，峰值内存 %.1f MiB",
                  elapsed, percentile(echoes, 0.95), percentile(draws, 0.95), percentile(gaps, 0.95), gaps.max()!, (cpuSeconds() - cpu) / elapsed * 100, peak))
     for name in names { print("输出 \(name)：\(checkSequence(bench.terminals[name]!.text, name))") }
@@ -306,6 +323,9 @@ private func prepareProject(_ project: URL) throws {
         frames.append(milliseconds(since: start))
         try await Task.sleep(for: .milliseconds(10))
     }
+    reportTiming("各标签首次显示", first)
+    reportTiming("热切换与排版", switches)
+    reportTiming("热切换含位图", frames)
     print(String(format: "切换标签页 300 次　切换与排版 P95 %.1f ms，连同整窗位图绘制 中位数 %.1f / P95 %.1f / 最长 %.1f ms；首次显示最长 %.1f ms",
                  percentile(switches, 0.95), percentile(frames, 0.5), percentile(frames, 0.95), frames.max()!, first.max()!))
     await bench.finish()
@@ -363,6 +383,7 @@ func runStartupBench() throws {
         samples.append(milliseconds(since: start))
         child.waitUntilExit()
     }
+    reportTiming("热启动", Array(samples.dropFirst()))
     print(String(format: "启动到终端可输入　首次 %.0f ms，其后 30 次中位数 %.0f / P95 %.0f ms", samples[0],
                  percentile(Array(samples.dropFirst()), 0.5), percentile(Array(samples.dropFirst()), 0.95)))
 }

@@ -1,14 +1,60 @@
 import AppKit
 import WorkspaceCore
 
+/// 只观察本窗口，绝不消费事件。计时从第一次按下到第二次松开。
+struct ShiftGesture {
+    private var first: TimeInterval?
+    private var pressed: UInt16?
+    private var released = false
+
+    mutating func observe(_ event: NSEvent) -> Bool {
+        guard event.type != .mouseMoved else { return false }
+        guard event.type == .flagsChanged, event.keyCode == 56 || event.keyCode == 60,
+              event.modifierFlags.intersection([.command, .option, .control, .function]).isEmpty else {
+            self = Self()
+            return false
+        }
+        if let first, event.timestamp - first > 0.35 || event.timestamp < first { self = Self() }
+        if event.modifierFlags.contains(.shift) {
+            guard pressed == nil else { self = Self(); return false }
+            first = first ?? event.timestamp
+            pressed = event.keyCode
+        } else if pressed == event.keyCode {
+            if released { self = Self(); return true }
+            released = true
+            pressed = nil
+        } else { self = Self() }
+        return false
+    }
+}
+
 /// 在事件分发前得知鼠标按在哪个面板上。内容中的按钮和勾选框不会成为第一响应者，仅靠焦点变化无法判断。
 private final class ClickTrackingWindow: NSWindow {
     var onMouseDown: ((NSView) -> Void)?
+    var searchOwner: (() -> UUID?)?
+    var onDoubleShift: (() -> Void)?
+    var gesture = ShiftGesture()
+    private var owner: UUID?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        gesture = ShiftGesture()
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func sendEvent(_ event: NSEvent) {
         if [.leftMouseDown, .rightMouseDown].contains(event.type), let frame = contentView?.superview,
            let view = frame.hitTest(frame.convert(event.locationInWindow, from: nil)) { onMouseDown?(view) }
+        var trigger = false
+        if event.type == .flagsChanged, let id = searchOwner?(), attachedSheet == nil,
+           (firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+           NSEvent.pressedMouseButtons == 0 {
+            if owner != id { gesture = ShiftGesture(); owner = id }
+            trigger = gesture.observe(event)
+        } else if event.type != .mouseMoved { gesture = ShiftGesture() }
+        // SwiftTerm 的扩展键盘协议必须先收到最后一次松开。
         super.sendEvent(event)
+        if trigger, searchOwner?() == owner, attachedSheet == nil,
+           (firstResponder as? NSTextInputClient)?.hasMarkedText() != true { onDoubleShift?() }
     }
 }
 
@@ -67,9 +113,20 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
             backdrop.topAnchor.constraint(equalTo: content.topAnchor), backdrop.bottomAnchor.constraint(equalTo: top),
             backdrop.leadingAnchor.constraint(equalTo: content.leadingAnchor), backdrop.trailingAnchor.constraint(equalTo: content.trailingAnchor),
         ])
+        tiles.onPlacementChange = { [weak tabs] in tabs?.showPlacement($0) }
         window.onMouseDown = { [weak self] in
-            if let id = Self.panel(containing: $0) { self?.workbench.focusChanged(id) }
+            guard let self, let id = Self.panel(containing: $0) else { return }
+            self.workbench.focusChanged(id)
+            self.workbench.content(id)?.focusEntered($0, byClick: true)
         }
+        window.searchOwner = { [weak self, weak window, weak workbench] in
+            guard let self, let window, let workbench, workbench.focusedWindow == self.layoutID,
+                  workbench.doubleShiftEnabled, workbench.canFindFile,
+                  let responder = window.firstResponder as? NSView,
+                  Self.panel(containing: responder) == workbench.focusedPanel else { return nil }
+            return workbench.focusedPanel
+        }
+        window.onDoubleShift = { [weak workbench] in workbench?.findFile(nil) }
         observation = window.observe(\.firstResponder) { [weak self] _, _ in MainActor.assumeIsolated { self?.responderChanged() } }
     }
 
@@ -80,7 +137,7 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
         let tab = layout.active
         isRendering = true
         tiles.show(tab, views: Dictionary(uniqueKeysWithValues: layout.panels.compactMap { panel in panelView(panel.id).map { (panel.id, $0) } }))
-        for panel in tab.panels { panelView(panel.id)?.update(isFocused: panel.id == tab.focused, isZoomed: panel.id == tab.zoomed, isAlone: tab.visible?.panels.count == 1) }
+        for panel in tab.panels { panelView(panel.id)?.update(isFocused: panel.id == tab.focused, isZoomed: panel.id == tab.zoomed, isAlone: tab.visible?.panels.count == 1, hiddenCount: tab.zoomed == panel.id ? tab.panels.count - 1 : 0) }
         window.contentMinSize = minimumSize(tab, in: window)
         renderTitles(layout)
         if let focused = tab.focused.flatMap(panelView) {
@@ -119,10 +176,13 @@ final class WorkbenchWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
     }
 
     private func responderChanged() {
-        guard !isRendering, let id = (window?.firstResponder as? NSView).flatMap(Self.panel) else { return }
+        guard !isRendering, let responder = window?.firstResponder as? NSView,
+              !responder.isHiddenOrHasHiddenAncestor, let id = Self.panel(containing: responder) else { return }
         workbench.focusChanged(id)
+        workbench.content(id)?.focusEntered(responder, byClick: false)
     }
 
+    func windowDidResignKey(_ notification: Notification) { (window as? ClickTrackingWindow)?.gesture = ShiftGesture() }
     func windowDidBecomeKey(_ notification: Notification) { workbench.windowBecameKey(layoutID) }
     func windowDidEndLiveResize(_ notification: Notification) { reportFrame() }
     func windowDidMove(_ notification: Notification) { reportFrame() }

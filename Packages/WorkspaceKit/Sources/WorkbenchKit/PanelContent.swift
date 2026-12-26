@@ -20,12 +20,22 @@ public struct PanelViews {
     public var current: ProjectView
     public var isPinned: Bool
     public var branch: String?
+    public var visible: Set<ProjectView>
+    public var arrangement: ProjectArrangement
+    public var layouts: [ProjectArrangement]
+    public var arrange: @MainActor (ProjectArrangement) -> Void
     public var select: @MainActor (ProjectView) -> Void
     public var togglePin: @MainActor () -> Void
     public var showBranches: @MainActor (_ anchor: NSView) -> Void
 
     public init(available: [ProjectView], current: ProjectView, isPinned: Bool, branch: String?, select: @escaping @MainActor (ProjectView) -> Void,
-                togglePin: @escaping @MainActor () -> Void, showBranches: @escaping @MainActor (NSView) -> Void) {
+                togglePin: @escaping @MainActor () -> Void, showBranches: @escaping @MainActor (NSView) -> Void,
+                visible: Set<ProjectView> = [], arrangement: ProjectArrangement = .single, layouts: [ProjectArrangement] = [],
+                arrange: @escaping @MainActor (ProjectArrangement) -> Void = { _ in }) {
+        self.visible = visible
+        self.arrangement = arrangement
+        self.layouts = layouts
+        self.arrange = arrange
         self.available = available
         self.current = current
         self.isPinned = isPinned
@@ -55,6 +65,7 @@ public protocol PanelContent: AnyObject, Sendable {
     /// 程序已结束或连接已断开。
     var hasEnded: Bool { get }
     var onChange: (() -> Void)? { get set }
+    func focusEntered(_ view: NSView, byClick: Bool)
     func activate()
     func systemDidWake()
     func close() async
@@ -68,6 +79,7 @@ public extension PanelContent {
     var splitKind: PanelDescriptor.Kind { .terminal(directory: nil) }
     var closeWarning: String? { nil }
     var hasEnded: Bool { false }
+    func focusEntered(_ view: NSView, byClick: Bool) {}
     func activate() {}
     func systemDidWake() {}
     func close() async {}

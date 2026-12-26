@@ -66,10 +66,10 @@ import WorkspaceCore
     }
 }
 
-@MainActor func wait(_ limit: Duration = .seconds(8), until done: () -> Bool) async throws {
+@MainActor func wait(_ limit: Duration = .seconds(8), sourceLocation: SourceLocation = #_sourceLocation, until done: () -> Bool) async throws {
     let deadline = ContinuousClock.now + limit
     while !done() {
-        try #require(ContinuousClock.now < deadline, "等待超时")
+        try #require(ContinuousClock.now < deadline, "等待超时", sourceLocation: sourceLocation)
         try await Task.sleep(for: .milliseconds(10))
     }
 }
@@ -386,6 +386,9 @@ import WorkspaceCore
             log.reload()
             await log.finishLoading()
             #expect(log.rows.map(\.id) == [old])
+            log.retry()
+            await log.finishLoading()
+            #expect(log.rows.map(\.id) == [old] && !session.isTrusted)
         }
     }
 
@@ -407,6 +410,10 @@ import WorkspaceCore
             viewer.show(box.project.path + "/bin")
             await viewer.finishLoading()
             guard case .message = viewer.state else { Issue.record("二进制文件不应显示为文本"); return }
+            try box.write("bin", "修复后的内容")
+            viewer.retry()
+            await viewer.finishLoading()
+            #expect(text()?.text == "修复后的内容")
             viewer.close()
         }
     }
@@ -486,7 +493,7 @@ import WorkspaceCore
             #expect(window.view == .files)
             try await render("files-wide", NSSize(width: 860, height: 420), ProjectFilesView(model: window))
             try await render("files-narrow", NSSize(width: 420, height: 420), ProjectFilesView(model: window))
-            window.showsList = true
+            window.fileList.isOpen = true
             try await render("files-narrow-list", NSSize(width: 420, height: 420), ProjectFilesView(model: window))
             session.commit.set(try #require(session.status?.changes.first), selected: true)
             session.commit.message = "更新源码"
@@ -496,7 +503,7 @@ import WorkspaceCore
             #expect(window.view == .git)
             try await render("git-wide", NSSize(width: 860, height: 460), ProjectGitView(model: window))
             try await render("git-narrow", NSSize(width: 420, height: 460), ProjectGitView(model: window))
-            window.showsList = true
+            window.gitList.isOpen = true
             try await render("git-narrow-list", NSSize(width: 420, height: 460), ProjectGitView(model: window))
             try await render("branches", NSSize(width: 380, height: 440), BranchMenu(model: window, dismiss: {}))
             let viewer = ChangeViewerModel(session: session)

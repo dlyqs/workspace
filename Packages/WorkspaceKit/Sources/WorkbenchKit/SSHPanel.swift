@@ -24,6 +24,10 @@ public final class SSHPanel: PanelContent {
         container.addSubview(terminal)
 
         message.alignment = .center
+        message.maximumNumberOfLines = 3
+        message.lineBreakMode = .byTruncatingMiddle
+        message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        placeholder.alignment = .centerX
         message.textColor = .secondaryLabelColor
         connectButton.bezelStyle = .rounded
         placeholder.orientation = .vertical
@@ -33,6 +37,7 @@ public final class SSHPanel: PanelContent {
         placeholder.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(placeholder)
         NSLayoutConstraint.activate([
+            message.widthAnchor.constraint(lessThanOrEqualTo: placeholder.widthAnchor),
             placeholder.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             placeholder.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             placeholder.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -32),
@@ -60,12 +65,14 @@ public final class SSHPanel: PanelContent {
     public var status: PanelStatus? {
         let reconnect: (String, @MainActor () -> Void) = ("重新连接", { [weak self] in self?.connect() })
         switch session.state {
-        case .disconnected: return PanelStatus("未连接")
+        case .disconnected: return PanelStatus("未连接", action: ("连接", { [weak self] in self?.connect() }))
         case .connecting: return PanelStatus("正在连接")
         case .running: return isWaitingAfterWake ? PanelStatus("已唤醒，等待服务器响应", level: .attention) : nil
         case .ended(code: 0): return PanelStatus("已断开", action: reconnect)
-        case .ended: return PanelStatus("连接中断", level: .problem, action: reconnect)
-        case .failed: return PanelStatus("连接失败", level: .problem)
+        case let .ended(code):
+            let reason = code.map { "（退出码 \($0)）" } ?? ""
+            return PanelStatus("连接中断\(reason)，请检查终端输出", level: .problem, action: reconnect)
+        case let .failed(reason): return PanelStatus(reason, level: .problem, action: ("重试", { [weak self] in self?.connect() }))
         }
     }
 
@@ -102,6 +109,10 @@ public final class SSHPanel: PanelContent {
             connectButton.title = "重试"
             placeholder.isHidden = false
         default: placeholder.isHidden = true
+        }
+        if !placeholder.isHidden {
+            message.toolTip = message.stringValue
+            connectButton.setAccessibilityLabel(connectButton.title + "，" + session.profile.name)
         }
         onChange?()
     }

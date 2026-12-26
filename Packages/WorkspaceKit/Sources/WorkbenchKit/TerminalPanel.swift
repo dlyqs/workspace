@@ -7,9 +7,11 @@ public final class TerminalPanel: PanelContent {
     public let session = TerminalSession()
     public var onChange: (() -> Void)?
     private var directory: String?
+    let tabTitle: String
 
     public init(directory: String?) {
         self.directory = directory
+        tabTitle = directory.map { ($0 as NSString).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 } ?? "终端"
         session.onStateChange = { [weak self] _ in self?.onChange?() }
         session.onTitleChange = { [weak self] _ in self?.onChange?() }
     }

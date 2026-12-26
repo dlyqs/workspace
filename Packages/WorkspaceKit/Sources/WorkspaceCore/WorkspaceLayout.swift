@@ -60,6 +60,11 @@ public struct TabLayout: Codable, Equatable, Identifiable, Sendable {
         return (largest.id, edge)
     }
 
+    /// 新面板按钮可在常规选位失败后尝试紧凑尺寸。预告和实际插入共用。
+    public func automaticPlacement(in size: CGSize, isCompact: Bool) -> (target: UUID, edge: Edge)? {
+        placement(in: size) ?? (isCompact ? placement(in: size, minimum: TileMetrics.compactMinimum) : nil)
+    }
+
     /// 指针位置对应的落点和预览范围。`size` 为内容区尺寸，原点在左上角。
     public func drop(_ panel: UUID, at point: CGPoint, in size: CGSize) -> (target: DropTarget, frame: CGRect)? {
         let area = CGRect(origin: .zero, size: size)
@@ -177,7 +182,7 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
         let tab = windows[index].activeIndex, active = windows[index].tabs[tab]
         if active.root == nil {
             windows[index].tabs[tab].insertOuter(panel, at: .left)
-        } else if let place = active.placement(in: size) ?? (isCompact ? active.placement(in: size, minimum: TileMetrics.compactMinimum) : nil) {
+        } else if let place = active.automaticPlacement(in: size, isCompact: isCompact) {
             windows[index].tabs[tab].insert(panel, at: place.edge, of: place.target)
         } else {
             addTab(panel, in: window)

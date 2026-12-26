@@ -38,6 +38,31 @@ private func openDescriptors() -> Int { (try? FileManager.default.contentsOfDire
         await b.close()
     }
 
+    /// 用户可以在收到退出通知后立刻重新打开。旧的异步回收还在等待，不应结束新进程。
+    @Test(arguments: [true, false]) func closingOneSessionNeverStopsItsReplacement(sameView: Bool) async throws {
+        let session = TerminalSession()
+        let replacement = sameView ? session : TerminalSession()
+        try #require(session.launch(LaunchSpec(executable: "/bin/cat")))
+        session.send("first\n")
+        try #require(await wait { session.text.contains("first") })
+        var newPID: pid_t?
+        session.onStateChange = { [weak session] state in
+            guard case .exited = state, let session else { return }
+            session.onStateChange = nil
+            if replacement.launch(LaunchSpec(executable: "/bin/cat")), case let .running(pid) = replacement.state {
+                newPID = pid
+            }
+        }
+        await session.close()
+        let expected = try #require(newPID)
+        #expect(replacement.state == .running(pid: expected))
+        if replacement.isRunning {
+            replacement.send("replacement\n")
+            #expect(await wait { replacement.text.contains("replacement") })
+        }
+        await replacement.close()
+    }
+
     @Test func resizeReachesTheProgram() async {
         let session = TerminalSession()
         session.launch(shell("trap 'stty size' WINCH; echo ready; while :; do sleep 0.05; done"))

@@ -30,6 +30,8 @@ public final class ChangeViewerModel {
 
     public let session: ProjectSession
     public private(set) var change: GitFileChange?
+    @ObservationIgnored weak var panel: ProjectWindowModel?
+    let position = DiffPosition()
     private(set) var state = DiffState.empty
     private(set) var conflict: Conflict?
     @ObservationIgnored private var limit = GitRepository.previewLimit
@@ -51,8 +53,13 @@ public final class ChangeViewerModel {
     }
 
     public func show(_ change: GitFileChange) {
-        if change.id != self.change?.id {
-            limit = GitRepository.previewLimit
+        show(change, restoring: nil)
+    }
+
+    func show(_ change: GitFileChange, restoring entry: ReadingHistory.Entry?) {
+        if entry != nil || change.id != self.change?.id {
+            position.reset(line: entry?.line ?? 1, expanded: entry?.expanded ?? false)
+            limit = position.expanded ? 64 << 20 : GitRepository.previewLimit
             state = .loading
             conflict = nil
         }
@@ -62,6 +69,8 @@ public final class ChangeViewerModel {
     }
 
     func loadAll() {
+        position.expanded = true
+        panel?.recordChange(visit: false)
         limit = 64 << 20
         load()
     }
@@ -141,7 +150,54 @@ public final class FileViewerModel {
     }
 
     /// 需要跳转到的源码行。每次请求标识不同，重复跳到同一处也有效。
-    struct Jump: Equatable { var line: Int; let id = UUID() }
+    struct Jump: Equatable { var line: Int; var highlight = false; let id = UUID() }
+    @ObservationIgnored public private(set) var currentLine = 1
+    @ObservationIgnored private var shouldRemember = false
+    @ObservationIgnored private var restricted = false
+    @ObservationIgnored private var needsPosition = true
+    @ObservationIgnored weak var panel: ProjectWindowModel?
+    let isPreview: Bool
+
+    func scrolled(_ line: Double) {
+        currentLine = max(1, Int(line))
+        guard !isPreview else { return }
+        panel?.recordFile(self, visit: false)
+        session.updatePosition(path, line: currentLine)
+    }
+
+    func restorePosition() {
+        jump = Jump(line: currentLine)
+    }
+
+    private func opened(at requested: Int? = nil, restoring entry: ReadingHistory.Entry? = nil) {
+        guard case let .text(content, _) = state else { return }
+        let initial = needsPosition
+        if needsPosition || requested != nil {
+            currentLine = min(content.lineCount, entry?.line ?? requested ?? session.lastLine(path) ?? 1)
+            if let entry {
+                mode = entry.mode
+                if currentLine != entry.line {
+                    let prefix = panel?.history.notice.map { $0 + "。" } ?? ""
+                    panel?.history.notice = prefix + "文件已缩短，已定位到最后一行"
+                }
+            } else if requested != nil && isMarkdown && mode == .reading { mode = .source }
+            jump = Jump(line: currentLine, highlight: requested != nil)
+            needsPosition = false
+        } else if currentLine > content.lineCount {
+            currentLine = content.lineCount
+            restorePosition()
+            panel?.recordFile(self, visit: false)
+        }
+        if pendingAnchor == nil || markdown == nil {
+            if shouldRemember || (initial && panel?.history.current == nil) { panel?.recordFile(self, visit: true) }
+            else if entry != nil { panel?.recordFile(self, visit: false) }
+        }
+        if shouldRemember {
+            shouldRemember = false
+            session.remember(path, line: currentLine)
+        }
+    }
+
 
     private nonisolated static let limit = 10 << 20
 
@@ -150,7 +206,9 @@ public final class FileViewerModel {
     private(set) var state = State.loading
     /// 仅 Markdown 文件才有。
     private(set) var markdown: MarkdownSource?
-    public var mode = MarkdownMode.reading
+    public var mode = MarkdownMode.reading {
+        didSet { if !needsPosition { panel?.recordFile(self, visit: false) } }
+    }
     private(set) var jump: Jump?
     private var allowedImages: Set<String> = []
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -166,26 +224,60 @@ public final class FileViewerModel {
 
     private struct Stamp: Equatable { var modified: Date?; var size: Int? }
 
-    public init(session: ProjectSession, path: String) {
+    public init(session: ProjectSession, path: String, remember: Bool = false, opening: FileOpening? = nil, preview: Bool = false) {
         self.session = session
         self.path = path
+        isPreview = preview
+        shouldRemember = remember
+        restricted = ProjectFiles.relative(path, in: session.path) != nil
         session.observe(self) { [weak self] directories, recursive in
             guard let self else { return }
             if recursive || directories.contains((self.path as NSString).deletingLastPathComponent) { self.load(force: false) }
         }
         watchOutside()
-        load(force: true)
+        if let opening { accept(opening) } else { load(force: true) }
+    }
+
+    func accept(_ opening: FileOpening, restoring entry: ReadingHistory.Entry? = nil) {
+        task?.cancel()
+        pendingAnchor = nil
+        watcher = nil
+        allowedImages = []
+        restricted = true
+        path = opening.path
+        stamp = Self.stamp(path)
+        markdown = opening.markdown
+        state = opening.state
+        needsPosition = true
+        shouldRemember = entry == nil
+        opened(at: opening.line, restoring: entry)
+        if let source = markdown {
+            task = Task {
+                let outline = await Task.detached(priority: .userInitiated) { source.outlined() }.value
+                if !Task.isCancelled { markdown = outline }
+            }
+        }
     }
 
     public func close() {
         task?.cancel()
         watcher = nil
+        if !isPreview { session.saveRecents() }
         session.stopObserving(self)
     }
 
     public func show(_ path: String, anchor: String? = nil) {
+        panel?.history.task?.cancel()
         pendingAnchor = anchor
-        guard path != self.path else { return followAnchor() }
+        shouldRemember = true
+        if path == self.path, case .text = state {
+            opened()
+            followAnchor()
+            return
+        }
+        restricted = ProjectFiles.relative(path, in: session.path) != nil
+        needsPosition = true
+        currentLine = 1
         self.path = path
         state = .loading
         markdown = nil
@@ -211,16 +303,24 @@ public final class FileViewerModel {
         MarkdownResources(directory: (path as NSString).deletingLastPathComponent, root: session.path, allowed: allowedImages)
     }
 
-    func jump(to heading: MarkdownHeading) { jump = Jump(line: heading.line) }
+    func jump(to heading: MarkdownHeading) {
+        currentLine = heading.line
+        jump = Jump(line: heading.line, highlight: true)
+        guard !isPreview else { return }
+        panel?.recordFile(self, visit: true)
+        session.remember(path, line: currentLine)
+    }
 
     private func followAnchor() {
         guard let anchor = pendingAnchor, let markdown else { return }
         pendingAnchor = nil
         if let heading = markdown.heading(slug: anchor) { jump(to: heading) }
+        else { panel?.recordFile(self, visit: true) }
     }
 
     /// 项目内的文件直接打开，其余目标交给用户确认。
     func follow(_ link: String) {
+        guard !isPreview else { return }
         switch resources.target(link) {
         case let .anchor(name): pendingAnchor = name; followAnchor()
         case let .file(path, anchor, isInside: true): openFile(path, anchor: anchor)
@@ -247,6 +347,11 @@ public final class FileViewerModel {
 
     func finishLoading() async { await task?.value }
 
+    func retry() {
+        state = .loading
+        load(force: true)
+    }
+
     private func load(force: Bool) {
         let latest = Self.stamp(path)
         guard force || latest != stamp else { return }
@@ -254,19 +359,26 @@ public final class FileViewerModel {
         task?.cancel()
         // 外部修改后需要目录才能找回阅读位置，因此只在首次打开时分两步。
         let isFirst = markdown == nil
-        task = Task { [path] in
+        task = Task { [path, restricted] in
+            guard !Task.isCancelled else { return }
             var (state, markdown) = await Task.detached(priority: .userInitiated) {
-                Self.prepare(path, isMarkdown: Self.isMarkdown(path))
+                Self.prepare(path, isMarkdown: Self.isMarkdown(path), restricted: restricted)
             }.value
             guard !Task.isCancelled else { return }
+            if restricted && ProjectFiles.identity(path) == nil {
+                self.state = .message("文件已移走或路径含链接，请重新选择")
+                self.markdown = nil
+                return
+            }
             if isFirst {
                 self.markdown = markdown
                 self.state = state
+                opened()
             }
             if let source = markdown { markdown = await Task.detached(priority: .userInitiated) { source.outlined() }.value }
             guard !Task.isCancelled else { return }
             self.markdown = markdown
-            if !isFirst { self.state = state }
+            if !isFirst { self.state = state; opened() }
             followAnchor()
         }
     }
@@ -276,23 +388,24 @@ public final class FileViewerModel {
         return Stamp(modified: attributes?[.modificationDate] as? Date, size: attributes?[.size] as? Int)
     }
 
-    private enum FileText { case text(String, isTruncated: Bool), message(String) }
+    enum FileText { case text(String, isTruncated: Bool), message(String) }
 
-    nonisolated static func prepare(_ path: String, isMarkdown: Bool) -> (State, MarkdownSource?) {
-        switch read(path) {
+    nonisolated static func prepare(_ path: String, isMarkdown: Bool, restricted: Bool = false) -> (State, MarkdownSource?) {
+        switch read(path, restricted: restricted) {
         case let .message(message): (.message(message), nil)
         case let .text(text, isTruncated):
             (.text(CodeContent(file: text), isTruncated: isTruncated), isMarkdown ? MarkdownSource(text, hasOutline: false) : nil)
         }
     }
 
-    private nonisolated static func read(_ path: String) -> FileText {
+    nonisolated static func read(_ path: String, restricted: Bool) -> FileText {
         // 管道和设备文件会让读取一直等待。
         var info = stat()
-        guard stat(path, &info) == 0 else { return .message("文件已不存在") }
-        guard info.st_mode & S_IFMT == S_IFREG else { return .message("不是普通文件，无法显示") }
-        guard let handle = FileHandle(forReadingAtPath: path) else { return .message("没有权限读取此文件") }
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (restricted ? O_NOFOLLOW_ANY : 0))
+        guard fd >= 0 else { return .message(errno == ENOENT ? "文件已不存在" : "没有权限读取此文件或路径含链接") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return .message("不是普通文件，无法显示") }
         guard let data = try? handle.read(upToCount: limit) ?? Data() else { return .message("无法读取此文件") }
         let truncated = info.st_size > limit
         // UTF-16 文本也含 NUL，先按字节序标记识别。
@@ -329,6 +442,8 @@ public final class GitLogModel {
     private(set) var parent: String?
     private(set) var file: GitFileChange?
     private(set) var diff = DiffState.empty
+    @ObservationIgnored weak var panel: ProjectWindowModel?
+    let position = DiffPosition()
     @ObservationIgnored private var tips: [String] = []
     @ObservationIgnored private var loadedQuery: GitLogQuery?
     @ObservationIgnored private var graph = GitGraph()
@@ -349,10 +464,15 @@ public final class GitLogModel {
         await diffTask?.value
     }
 
-    /// 引用或筛选条件变化后重新载入。两者都没变时不做任何事。
-    func reload(delay: Duration = .zero) {
+    func retry() {
+        session.refresh()
+        reload(force: true)
+    }
+
+    /// 引用或筛选条件变化后重新载入。只有用户手动重试才跳过去重。
+    func reload(delay: Duration = .zero, force: Bool = false) {
         let tips = session.snapshot.tips(query.scope)
-        guard session.isLoaded, tips != self.tips || query != loadedQuery else { return }
+        guard session.isLoaded, force || tips != self.tips || query != loadedQuery else { return }
         // 仅引用变化时保留已翻到的深度，避免列表突然变短。
         let count = query == loadedQuery ? min(max(rows.count, Self.pageSize), 2000) : Self.pageSize
         self.tips = tips
@@ -408,6 +528,7 @@ public final class GitLogModel {
         parent = nil
         file = nil
         diff = .empty
+        position.reset()
     }
 
     func select(_ commit: String?) {
@@ -416,13 +537,18 @@ public final class GitLogModel {
         clearSelection()
         selection = commit
         loadFiles(row.commit, parent: row.commit.parents.first)
+        panel?.recordLog(visit: true)
     }
 
     func compare(with parent: String) {
-        guard let commit = details?.commit else { return }
+        guard let commit = details?.commit, commit.parents.contains(parent), parent != self.parent else { return }
+        diffTask?.cancel()
+        position.reset()
+        files = []
         file = nil
         diff = .empty
         loadFiles(commit, parent: parent)
+        panel?.recordLog(visit: true)
     }
 
     private func loadFiles(_ commit: GitCommit, parent: String?) {
@@ -444,10 +570,34 @@ public final class GitLogModel {
     }
 
     func select(_ file: GitFileChange?, limit: Int = GitRepository.previewLimit) {
+        let changed = self.file?.id != file?.id
+        if changed { position.reset() }
+        position.expanded = limit > GitRepository.previewLimit
+        loadDiff(file, limit: limit)
+        panel?.recordLog(visit: changed && file != nil)
+    }
+
+    func restore(_ details: GitCommitDetails, parent: String?, files: [GitFileChange], file: GitFileChange?, entry: ReadingHistory.Entry) {
+        clearSelection()
+        if !rows.contains(where: { $0.id == details.commit.id }) {
+            // 被当前筛选条件排除或已翻出列表时，使用现有的提交编号定位。
+            query = GitLogQuery()
+            query.text = details.commit.id
+            reload()
+        }
+        selection = details.commit.id
+        self.details = details
+        self.files = files
+        self.parent = parent
+        position.reset(line: entry.line, expanded: entry.expanded)
+        loadDiff(file, limit: entry.expanded ? 64 << 20 : GitRepository.previewLimit)
+    }
+
+    private func loadDiff(_ file: GitFileChange?, limit: Int) {
         diffTask?.cancel()
         self.file = file
         guard let file, let commit = selection, let repository = session.repository else { diff = .empty; return }
-        if limit == GitRepository.previewLimit { diff = .loading }
+        if limit == GitRepository.previewLimit || position.line > 1 { diff = .loading }
         diffTask = Task { [parent] in
             do {
                 let state = await DiffState.make(try await repository.diff(file, source: .commit(commit, parent: parent), limit: limit))

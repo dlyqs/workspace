@@ -270,6 +270,11 @@ private func withStore(_ sources: [FakeSource], providers: [any AccountProvider]
         while model.isDiscovering { try await Task.sleep(for: .milliseconds(5)) }
         try await render(AccountsView(model: model), "empty", CGSize(width: 640, height: 420))
         let row = AccountRowModel(AccountState(record: AccountRecord(service: .openAI), status: .ready, snapshot: reading("a", used: 62).snapshot))
+        var failed = row.state
+        failed.record.alias = String(repeating: "测试账号", count: 10)
+        failed.status = .failed(.network)
+        model.apply([failed])
+        try await render(AccountsView(model: model), "narrow-failure", CGSize(width: 150, height: 420))
         row.history = [4, 18, 31, 31, 47, 62].enumerated().map { index, used in
             QuotaSample(windowID: "main/10080", sampledAt: start - Double(6 - index) * 21600, usedPercent: used, resetsAt: nil)
         }

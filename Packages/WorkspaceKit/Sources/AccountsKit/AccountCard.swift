@@ -27,7 +27,7 @@ struct AccountCard: View {
     }
 
     private var account: AccountState { row.state }
-    private var name: String { account.record.alias ?? account.record.identity?.maskedEmail ?? "正在登录" }
+    private var name: String { account.status == .signingIn ? "正在登录" : AccountText.displayName(account) }
 
     // MARK: 标题
 
@@ -136,8 +136,8 @@ struct AccountCard: View {
         case let .failed(failure):
             warning(failure, now) { if let client = account.consentClient { Button("允许") { model.allow(client) } } }
         case .idle, .ready, .refreshing:
-            if let snapshot = account.snapshot {
-                if account.isStale(at: now) { note("数据截至\(AccountText.moment(snapshot.sampledAt, from: now))\(account.isDormant ? "，再次登录后更新" : "")") }
+            if account.snapshot != nil {
+                if account.isStale(at: now) { note(AccountText.lastSuccess(account, at: now) + (account.isDormant ? "，再次登录后更新" : "，可点刷新重试")) }
                 else if case .limited(until: nil) = account.availability(at: now) { note("额度已受限，恢复时间未提供") }
             } else if account.status == .refreshing { note("正在读取额度") } else { note("尚未取得额度") }
         }
@@ -150,7 +150,7 @@ struct AccountCard: View {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("注意")
             VStack(alignment: .leading, spacing: 1) {
                 Text(AccountText.failure(failure, service: account.record.service)).fixedSize(horizontal: false, vertical: true)
-                if let sampled = account.snapshot?.sampledAt { Text("数据截至\(AccountText.moment(sampled, from: now))").foregroundStyle(.secondary) }
+                Text(AccountText.lastSuccess(account, at: now)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
             action().controlSize(.small)

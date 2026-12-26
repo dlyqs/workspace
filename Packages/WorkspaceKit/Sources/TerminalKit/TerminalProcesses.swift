@@ -3,19 +3,17 @@ import Foundation
 
 /// 查询和结束附着在某个终端设备上的进程。
 enum TerminalProcesses {
-    static func attached(to device: dev_t) -> [pid_t] {
+    static func attached(to device: dev_t, session: pid_t) -> [pid_t] {
         let type = UInt32(PROC_TTY_ONLY), info = UInt32(bitPattern: device)
         let bytes = proc_listpids(type, info, nil, 0)
         guard bytes > 0 else { return [] }
         // 查询间隙可能有新进程，多留一些空间。
         var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.size + 16)
         let used = pids.withUnsafeMutableBytes { proc_listpids(type, info, $0.baseAddress, Int32($0.count)) }
-        return pids.prefix(max(0, Int(used)) / MemoryLayout<pid_t>.size).filter { $0 > 0 && $0 != getpid() }
-    }
-
-    static func signal(_ signal: Int32, device: dev_t) {
-        // 逐个进程发送。登录 shell 的后台任务各有进程组，只通知前台组会遗漏。
-        attached(to: device).forEach { kill($0, signal) }
+        // forkpty 的子进程是会话首进程。设备号可以立即复用，后台进程组仍属于原会话。
+        return pids.prefix(max(0, Int(used)) / MemoryLayout<pid_t>.size).filter {
+            $0 > 0 && $0 != getpid() && getsid($0) == session
+        }
     }
 
     static func workingDirectory(of pid: pid_t) -> String? {

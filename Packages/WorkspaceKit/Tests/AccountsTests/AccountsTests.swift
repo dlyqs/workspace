@@ -259,6 +259,18 @@ private func withPaths<Result>(isolation: isolated (any Actor)? = #isolation, _ 
         }
     }
 
+    @Test func staleSummaryUsesLastSuccessfulSample() {
+        let now = start + 7200
+        var expired = state(snapshot(used: 42), .failed(.network))
+        expired.record.alias = "测试账号"
+        expired.lastAttempt = now
+        #expect(AccountText.displayName(expired) == "测试账号")
+        #expect(AccountText.failure(.network, service: .openAI).contains("检查网络"))
+        #expect(AccountText.lastSuccess(expired, at: now) == "上次成功更新于" + AccountText.moment(start, from: now))
+        expired.snapshot = nil
+        #expect(AccountText.lastSuccess(expired, at: now) == "尚未成功读取额度")
+    }
+
     @Test func staleOrExhaustedAccountsAreNotAvailable() {
         #expect(state(snapshot(used: 50)).availability(at: start) == .available)
         #expect(state(snapshot(used: 100)).availability(at: start) == .limited(until: start + 3600))

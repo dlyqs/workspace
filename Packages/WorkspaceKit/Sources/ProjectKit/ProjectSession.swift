@@ -29,6 +29,11 @@ public final class ProjectSession: Identifiable {
 
     public let path: String
     public let tree: FileTreeModel
+    public private(set) var recentFiles: [RecentFile]
+    let fileIndex: ProjectFileIndex
+    @ObservationIgnored private var panels: Set<ObjectIdentifier> = []
+
+    @ObservationIgnored private var positionTask: Task<Void, Never>?
     public private(set) var isTrusted: Bool
     public private(set) var repository: GitRepository?
     public private(set) var snapshot = GitSnapshot()
@@ -43,6 +48,9 @@ public final class ProjectSession: Identifiable {
     @ObservationIgnored private weak var library: ProjectLibrary?
     @ObservationIgnored private let client: GitClient?
     @ObservationIgnored private var watcher: FileWatcher?
+    @ObservationIgnored private var watchedRoots: Set<String> = []
+    @ObservationIgnored private var detectingRepository = false
+    @ObservationIgnored private var detectAgain = false
     @ObservationIgnored private var pending: Refresh = []
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var operationTask: Task<Void, Never>?
@@ -55,6 +63,9 @@ public final class ProjectSession: Identifiable {
 
     init(record: ProjectRecord, library: ProjectLibrary) {
         path = record.path
+        var seen = Set<String>()
+        recentFiles = Array((record.recentFiles ?? []).filter { ProjectFiles.valid($0.path) && $0.line > 0 && seen.insert($0.path).inserted }.prefix(30))
+        fileIndex = ProjectFileIndex(root: record.path)
         isTrusted = record.isTrusted
         self.library = library
         client = library.client
@@ -66,10 +77,69 @@ public final class ProjectSession: Identifiable {
         Task { await openRepository() }
     }
 
+    // MARK: 文件清单与最近位置
+
+    func attach(_ panel: ProjectWindowModel) { panels.insert(ObjectIdentifier(panel)) }
+    func detach(_ panel: ProjectWindowModel) {
+        panels.remove(ObjectIdentifier(panel))
+        if panels.isEmpty { fileIndex.releaseCache() }
+    }
+
+    func remember(_ path: String, line: Int) {
+        guard let name = ProjectFiles.relative(path, in: self.path), ProjectFiles.identity(path) != nil else { return }
+        recentFiles.removeAll { $0.path == name }
+        recentFiles.insert(RecentFile(path: name, line: max(1, line)), at: 0)
+        if recentFiles.count > 30 { recentFiles.removeLast() }
+        saveRecents()
+    }
+
+    func lastLine(_ path: String) -> Int? {
+        guard let name = ProjectFiles.relative(path, in: self.path) else { return nil }
+        return recentFiles.first { $0.path == name }?.line
+    }
+
+    func updatePosition(_ path: String, line: Int) {
+        guard let name = ProjectFiles.relative(path, in: self.path),
+              let i = recentFiles.firstIndex(where: { $0.path == name }), recentFiles[i].line != line else { return }
+        recentFiles[i].line = max(1, line)
+        positionTask?.cancel()
+        positionTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            if !Task.isCancelled { self?.saveRecents() }
+        }
+    }
+
+    func saveRecents() {
+        positionTask?.cancel()
+        guard let library, let record = library.records.first(where: { $0.path == path }),
+              (record.recentFiles ?? []) != recentFiles else { return }
+        library.update(path) { $0.recentFiles = recentFiles }
+    }
+
+    func removeRecent(_ name: String?) {
+        recentFiles.removeAll { name == nil || $0.path == name }
+        saveRecents()
+    }
+
+    private func configureIndex() {
+        fileIndex.configure(client: repository?.isTrusted == true ? client : nil, includeIgnored: false)
+    }
+
     // MARK: 载入与刷新
 
-    func openRepository() async {
-        defer { isLoaded = true }
+    private func openRepository() async {
+        // 同一批目录事件可能包含多个 Git 目录。串行识别，避免较早的空结果覆盖新仓库。
+        guard !detectingRepository else { detectAgain = true; return }
+        detectingRepository = true
+        defer { detectingRepository = false }
+        repeat {
+            detectAgain = false
+            await detectRepository()
+        } while detectAgain && repository == nil
+    }
+
+    private func detectRepository() async {
+        defer { isLoaded = true; configureIndex() }
         guard let client else {
             problem = "找不到可信的 Git 程序"
             watch([path])
@@ -92,6 +162,9 @@ public final class ProjectSession: Identifiable {
     private func watch(_ paths: [String]) {
         let unique = Set(paths)
         let roots = unique.filter { path in !unique.contains { $0 != path && path.hasPrefix($0 + "/") } }
+        // 普通项目原地移除、重建 .git 时监听范围相同，保留等待派发的文件事件。
+        guard watchedRoots != roots else { return }
+        watchedRoots = roots
         watcher = FileWatcher(paths: roots.sorted()) { [weak self] events in
             Task { @MainActor in self?.filesChanged(events) }
         }
@@ -99,19 +172,21 @@ public final class ProjectSession: Identifiable {
 
     private func filesChanged(_ events: [FileWatcher.Event]) {
         var refresh: Refresh = []
-        var directories: [String] = [], recursive = false
+        var directories: [String] = [], recursive = false, checkRepository = false
         for event in events {
             if let inside = repositoryPath(event.directory) {
                 // 对象写入不影响显示，随后的引用变化会另行通知。
                 if event.isRecursive || !(inside.hasPrefix("objects") || inside.hasPrefix("logs")) { refresh.formUnion(.all) }
             } else {
-                if repository == nil, event.directory == path || event.directory.contains("/.git") { reopenIfNeeded() }
+                if repository == nil, event.directory == path || event.directory.contains("/.git") { checkRepository = true }
                 refresh.insert(.status)
                 directories.append(event.directory)
                 recursive = recursive || event.isRecursive
                 tree.refresh(event.directory, recursive: event.isRecursive)
             }
         }
+        if checkRepository { reopenIfNeeded() }
+        fileIndex.changed(directories, recursive: recursive)
         if !directories.isEmpty { observers.values.forEach { $0(directories, recursive) } }
         schedule(refresh)
     }
@@ -187,7 +262,13 @@ public final class ProjectSession: Identifiable {
         }
     }
 
-    public func refresh() { schedule(.all) }
+    public func refresh() {
+        if repository == nil {
+            Task { await openRepository() }
+        } else {
+            schedule(.all)
+        }
+    }
 
     /// 目录内文件变化时通知。`recursive` 表示子目录也可能变化。
     func observe(_ owner: AnyObject, _ handler: @escaping (_ directories: [String], _ recursive: Bool) -> Void) {
@@ -202,6 +283,7 @@ public final class ProjectSession: Identifiable {
         isTrusted = true
         library?.update(path) { $0.isTrusted = true }
         repository = repository?.trusting()
+        configureIndex()
         schedule(.all)
     }
 

@@ -1,6 +1,6 @@
 # Workspace · macOS 工作台
 
-原生 macOS 工作台。已实现标签页与平铺窗口、本地终端、SSH、项目目录与 Git、Markdown 阅读，以及自动读取本机 ChatGPT、Claude、Cursor 与 Antigravity（Gemini）登录的多账号额度。本文记录架构、运行路径和维护边界。工作台基础能力见[实施计划](./workbench-plan.md)，项目内查找、布局和导航改进见[体验升级计划](./ux-plan.md)。多窗口界面的设计与规则见[改造计划](./window-redesign-plan.md)，本轮启动、窗口导航和审阅入口见[界面计划](./ui-plan.md)。Workspace 暂用仓库名。
+原生 macOS 工作台。已实现标签页与平铺窗口、本地终端、SSH、项目目录与 Git、Markdown 阅读，以及自动读取本机 ChatGPT、Claude、Cursor 与 Antigravity（Gemini）登录的多账号额度。本文记录架构、运行路径和维护边界。常用操作与快捷键见[使用说明](../README.md#使用)。
 
 ## 运行环境
 
@@ -11,7 +11,7 @@ Scripts/build-app.sh   # 生成 dist/Workspace.app，可另给输出目录，例
 Scripts/test.sh        # 构建并运行全部测试
 ```
 
-直接使用 `swift build` 前先执行 `source Scripts/swiftpm-env.sh`。合成回归用 `Scripts/test.sh --isolated`，在临时主目录中限制 Git 只访问本地文件，排除三组真实客户端和本机登录、钥匙串、额外密码环境。离屏对照和 Release 基准见[隔离复测](./ui-review/phase7/reproduce.md)。
+直接使用 `swift build` 前先执行 `source Scripts/swiftpm-env.sh`。合成回归用 `Scripts/test.sh --isolated`，在临时主目录中限制 Git 只访问本地文件，排除三组真实客户端和本机登录、钥匙串、额外密码环境。性能基准见[测试与性能](../README.md#测试与性能)。
 
 | 路径 | 职责 | 维护要点 |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ Scripts/test.sh        # 构建并运行全部测试
 - `SearchSelection` 统一打开列表、文件与正文查找的选中提示。空结果说明当前范围和下一步。文件、差异和 Git 日志分别在原视图中重试，只读重试不改变信任。SSH 中断显示退出码，恢复连接仍需主动操作。账号卡片可用宽度低于 300 pt 后将操作和错误说明纵向排列。`AccountsModel` 只在用户排序、整组刷新或账号集合及默认登录顺序改变时重排。单行和定时刷新保留行对象，超过 120 ms 才显示行内进度。额度过期或刷新失败时，使用 `snapshot.sampledAt` 显示上次成功时间，尚无快照时明确说明。
 - `FilePalette` 与 `SearchPalette` 各有一个 `PaletteEditor`，仅为主查询框复用 AppKit 文本编辑器。关闭时结束组字并清空编辑器，浮层、输入框和搜索模型按原生命周期释放。正文定位后仍需往返的查询由项目面板持有，重开时从模型填回。目录、扩展名等其他输入控件独立编辑。
 - 关闭运行中的面板、标签页、窗口或退出时，按作用范围列出警告。长标题和长清单在确认框中滚动查看，保持取消为默认操作。删除服务器、移除最近项目在确认后复核目标，清空文件记录仅影响当前项目。Git 写操作仍由 `OperationPrompt` 和 `ProjectSession.perform` 管理。账号移除和清除历史分别注明目标和影响。
-- 本轮 `dist/ui-p7` 的[试用与回退](./ui-review/phase8.md)使用 `dist/ui-p8` 下的独立项目。不同版本仍可能共用布局和项目记录，先退出其他版本，不清空日用布局。v2 互读只保证旧版能按单区域恢复，旧版再保存时可能丢失新字段。[上轮清单](./acceptance.md#体验升级候选版)针对 `dist/ux-phase-7`。
+- 不同版本可能共用布局和项目记录，切换前先保存工作并退出其他版本。v2 互读只保证旧版能按单区域恢复，旧版再保存时可能丢失新字段。
 
 ## 数据与诊断
 
